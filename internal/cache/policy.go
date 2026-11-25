@@ -107,6 +107,79 @@ func (b *Backoff) Fail(now time.Time, base, limit time.Duration) {
 
 func (b *Backoff) Reset() { *b = Backoff{} }
 
+// Backoffs is a set of failure backoffs keyed by name, for work that fails
+// per scope or per response. It is bounded: a set past its bound forgets
+// the records that are due first, and only a storm of distinct failing keys
+// evicts a live one — a dropped record costs one retry. Like Backoff it
+// takes no lock of its own; the mutex of its owner guards it.
+type Backoffs struct {
+	entries map[string]*Backoff
+	bound   int
+}
+
+// NewBackoffs returns a set that holds up to bound records.
+func NewBackoffs(bound int) Backoffs { return Backoffs{bound: bound} }
+
+// Wait reports how much longer the work for key must hold back: zero when
+// an attempt may run or the key never failed.
+func (b *Backoffs) Wait(key string, now time.Time) time.Duration {
+	return b.record(key).Wait(now)
+}
+
+// Blocked reports whether the work for key failed inside its backoff window.
+func (b *Backoffs) Blocked(key string, now time.Time) bool {
+	return !b.record(key).Due(now)
+}
+
+// Fail records a failure of key at now: the first one waits base, each
+// further one twice as long, up to limit.
+func (b *Backoffs) Fail(key string, now time.Time, base, limit time.Duration) {
+	if b.entries == nil {
+		b.entries = make(map[string]*Backoff)
+	}
+	backoff := b.entries[key]
+	if backoff == nil {
+		if len(b.entries) >= b.bound {
+			for other, entry := range b.entries {
+				if entry.Due(now) {
+					delete(b.entries, other)
+				}
+			}
+			for other := range b.entries {
+				if len(b.entries) < b.bound {
+					break
+				}
+				delete(b.entries, other)
+			}
+		}
+		backoff = &Backoff{}
+		b.entries[key] = backoff
+	}
+	backoff.Fail(now, base, limit)
+}
+
+// Reset forgets the failures of key.
+func (b *Backoffs) Reset(key string) { delete(b.entries, key) }
+
+// Pending counts the keys still holding back.
+func (b *Backoffs) Pending(now time.Time) int {
+	var pending int
+	for _, backoff := range b.entries {
+		if !backoff.Due(now) {
+			pending++
+		}
+	}
+	return pending
+}
+
+// record is the record for key, a healthy one when there is none.
+func (b *Backoffs) record(key string) *Backoff {
+	if backoff := b.entries[key]; backoff != nil {
+		return backoff
+	}
+	return &Backoff{}
+}
+
 // reconcileHydrationDelta bounds root accumulation between reconciles when
 // the upstream ref picture never changes: fleets fetching unadvertised
 // SHAs hydrate one root per fetch without moving any advertised ref, so
@@ -135,22 +208,21 @@ var (
 )
 
 // hydrationBackoffSources bounds the scopes remembered for failed
-// hydrations; only a fleet of distinct failing repositories reaches it, and
-// a dropped record costs one more attempt.
+// hydrations; only a fleet of distinct failing repositories reaches it.
 const hydrationBackoffSources = 4096
 
 // Hydration backoff lives on the store rather than on the scope's entry: a
 // scope whose very first hydration fails never publishes bytes, and its
 // entry is dropped as empty when the lease is released. Remembered here,
-// the failure still spares the next requests the repeat attempt.
+// the failure still spares the next requests the repeat attempt. The four
+// below take the store lock for it.
 
 // hydrationBlocked reports whether the scope's last hydration failed inside
 // the backoff window.
 func (s *Store) hydrationBlocked(key string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	backoff := s.hydrationBackoffs[key]
-	return backoff != nil && !backoff.Due(time.Now())
+	return s.hydrationBackoffs.Blocked(key, time.Now())
 }
 
 // hydrationFailed records a failed hydration of the scope and reports the
@@ -159,46 +231,21 @@ func (s *Store) hydrationFailed(key string) time.Duration {
 	now := time.Now()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.hydrationBackoffs == nil {
-		s.hydrationBackoffs = make(map[string]*Backoff)
-	}
-	backoff := s.hydrationBackoffs[key]
-	if backoff == nil {
-		if len(s.hydrationBackoffs) >= hydrationBackoffSources {
-			for other, entry := range s.hydrationBackoffs {
-				if entry.Due(now) {
-					delete(s.hydrationBackoffs, other)
-				}
-			}
-			for other := range s.hydrationBackoffs {
-				if len(s.hydrationBackoffs) < hydrationBackoffSources {
-					break
-				}
-				delete(s.hydrationBackoffs, other)
-			}
-		}
-		backoff = &Backoff{}
-		s.hydrationBackoffs[key] = backoff
-	}
-	backoff.Fail(now, hydrationFailureBackoff, failureBackoffLimit)
-	return backoff.Wait(time.Now())
+	s.hydrationBackoffs.Fail(key, now, hydrationFailureBackoff, failureBackoffLimit)
+	return s.hydrationBackoffs.Wait(key, now)
 }
 
 // hydrationWait reports how much longer the scope's hydration is backed off.
 func (s *Store) hydrationWait(key string) time.Duration {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	backoff := s.hydrationBackoffs[key]
-	if backoff == nil {
-		return 0
-	}
-	return backoff.Wait(time.Now())
+	return s.hydrationBackoffs.Wait(key, time.Now())
 }
 
 // hydrationRecovered forgets a scope's failed hydrations after a success.
 func (s *Store) hydrationRecovered(key string) {
 	s.mu.Lock()
-	delete(s.hydrationBackoffs, key)
+	s.hydrationBackoffs.Reset(key)
 	s.mu.Unlock()
 }
 
@@ -560,13 +607,24 @@ func (s *Store) cleanTrash() {
 		pending := s.trash
 		s.trash = nil
 		s.mu.Unlock()
+		var failed []string
 		for _, path := range pending {
 			if err := os.RemoveAll(path); err != nil {
 				s.Git.Logger().LogAttrs(context.Background(), slog.LevelDebug, "evicted repository cleanup deferred", logging.ErrorAttrs(err)...)
-				s.mu.Lock()
-				s.trash = append(s.trash, path)
-				s.mu.Unlock()
+				failed = append(failed, path)
 			}
+		}
+		if len(failed) > 0 {
+			s.mu.Lock()
+			s.trash = append(s.trash, failed...)
+			// Stop looping when this pass made no progress; the next release
+			// or eviction will schedule another pass.
+			if len(failed) == len(pending) {
+				s.cleaning = false
+				s.mu.Unlock()
+				return
+			}
+			s.mu.Unlock()
 		}
 	}
 }

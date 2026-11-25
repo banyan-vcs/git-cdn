@@ -228,7 +228,8 @@ func (l *Lease) prunePacks(dir string, limit int64) {
 	var total int64
 	var packs []packed
 	var staging []string
-	l.store.mu.Lock()
+	// The directory is read before the store lock is taken: one stat per
+	// entry must not hold the mutex every other scope's gate waits on.
 	for _, entry := range entries {
 		path := filepath.Join(dir, entry.Name())
 		if entry.IsDir() {
@@ -245,13 +246,17 @@ func (l *Lease) prunePacks(dir string, limit int64) {
 		p := packed{path: path, size: info.Size(), accessed: info.ModTime()}
 		if dash := strings.LastIndexByte(entry.Name(), '-'); dash > 0 {
 			p.hexed = entry.Name()[:dash]
-			if indexed := l.entry.packs[p.hexed]; indexed != nil {
-				p.accessed, p.indexed = indexed.accessed, true
-			}
 		}
 		packs = append(packs, p)
 		total += info.Size()
 	}
+	l.store.mu.Lock()
+	for i := range packs {
+		if indexed := l.entry.packs[packs[i].hexed]; indexed != nil {
+			packs[i].accessed, packs[i].indexed = indexed.accessed, true
+		}
+	}
+	l.store.mu.Unlock()
 	// Oldest recency first. An entry outside the index was never served by
 	// this process and is not reachable through it; it goes before any
 	// indexed entry, oldest publish first.
@@ -265,7 +270,6 @@ func (l *Lease) prunePacks(dir string, limit int64) {
 		}
 		return a.accessed.Before(b.accessed)
 	})
-	l.store.mu.Unlock()
 	for _, path := range staging {
 		_ = os.Remove(path)
 	}
