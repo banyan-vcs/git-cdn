@@ -131,14 +131,18 @@ func TestSnapshotFingerprintBindsTheRefList(t *testing.T) {
 	require.NoError(t, err)
 	reordered, err := ParseRefs(build(b+" refs/heads/dev", a+" refs/heads/main"))
 	require.NoError(t, err)
+	plain, err := ParseRefs(build(a + " refs/heads/main"))
+	require.NoError(t, err)
 	withUnborn, err := ParseRefs(build("unborn HEAD symref-target:refs/heads/main", a+" refs/heads/main"))
 	require.NoError(t, err)
-	shorter, err := ParseRefs(build(a + " refs/heads/main"))
+	elsewhere, err := ParseRefs(build("unborn HEAD symref-target:refs/heads/trunk", a+" refs/heads/main"))
 	require.NoError(t, err)
 	require.Equal(t, first.Fingerprint(), again.Fingerprint(), "identical ref lists must share one fingerprint")
 	require.NotEqual(t, first.Fingerprint(), reordered.Fingerprint(), "ref order is part of the fingerprint")
-	require.NotEqual(t, first.Fingerprint(), withUnborn.Fingerprint(), "an unborn ref shifts the fingerprint")
-	require.NotEqual(t, first.Fingerprint(), shorter.Fingerprint(), "a missing ref changes the fingerprint")
+	// The ref lists are the same in these three; only the unborn line differs.
+	require.NotEqual(t, plain.Fingerprint(), withUnborn.Fingerprint(), "an unborn ref shifts the fingerprint")
+	require.NotEqual(t, withUnborn.Fingerprint(), elsewhere.Fingerprint(), "the unborn branch is part of the fingerprint")
+	require.NotEqual(t, first.Fingerprint(), plain.Fingerprint(), "a missing ref changes the fingerprint")
 }
 
 func FuzzParseFetch(f *testing.F) {

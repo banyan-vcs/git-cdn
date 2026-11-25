@@ -137,7 +137,7 @@ func ParseFetch(data []byte) (Fetch, error) {
 					return f, fmt.Errorf("duplicate command")
 				}
 				f.Command = strings.TrimPrefix(line, "command=")
-			case strings.HasPrefix(line, "agent="), line == "object-format=sha1":
+			case strings.HasPrefix(line, "agent="), strings.HasPrefix(line, "session-id="), line == "object-format=sha1":
 			default:
 				f.Supported = false
 			}
@@ -273,6 +273,10 @@ func ParseRefs(data []byte) (Snapshot, error) {
 			return s, fmt.Errorf("invalid ref")
 		}
 		if fields[0] == "unborn" {
+			// Not a ref, but part of the advertisement: the branch an
+			// empty repository starts on belongs to the fingerprint.
+			digest.Write(p.Data)
+			digest.Write([]byte{0})
 			continue
 		}
 		if !OID(fields[0]) {
