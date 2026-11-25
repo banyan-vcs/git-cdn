@@ -83,8 +83,8 @@ func (s *Server) warmResponse(ctx context.Context, scope string, key []byte, sto
 		return fallback
 	}
 	fallback.size = info.Size()
-	registryKey := scope + "/" + hex.EncodeToString(key)
-	sub := s.fanouts.join(registryKey, stored.Name(), stored, func() {
+	broadcast := responseKey(scope, key)
+	sub := s.fanouts.join(broadcast, stored.Name(), stored, func() {
 		s.fanoutDetached.Add(1)
 		s.logger.Debug("response broadcast backpressure", "cache_key", scope, "reason", "subscriber_queue_full")
 	})
@@ -206,58 +206,38 @@ const (
 	generationFailureEntries = 1024
 )
 
-// generationFailures remembers, per scope and response key, the responses
-// that could not be generated. The key binds the live snapshot, so a new
-// tip or tag starts clean without an explicit expiry.
-type generationFailures struct {
-	mu      sync.Mutex
-	entries map[string]*cache.Backoff
-}
-
-func generationKey(scope string, key []byte) string {
+// responseKey names one response within its scope: the failure record, the
+// shared generation and the broadcast all go by it.
+func responseKey(scope string, key []byte) string {
 	return scope + "/" + hex.EncodeToString(key)
 }
+
+// generationFailures remembers, per scope and response key, the responses
+// that could not be generated, in a bounded set. The key binds the live
+// snapshot, so a new tip or tag starts clean without an explicit expiry.
+type generationFailures struct {
+	mu      sync.Mutex
+	records cache.Backoffs
+}
+
+// init readies the set with its bound; the zero value would hold none.
+func (g *generationFailures) init() { g.records = cache.NewBackoffs(generationFailureEntries) }
 
 func (g *generationFailures) blocked(key string) bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	backoff := g.entries[key]
-	return backoff != nil && !backoff.Due(time.Now())
+	return g.records.Blocked(key, time.Now())
 }
 
 func (g *generationFailures) fail(key string) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if g.entries == nil {
-		g.entries = make(map[string]*cache.Backoff)
-	}
-	backoff := g.entries[key]
-	if backoff == nil {
-		if len(g.entries) >= generationFailureEntries {
-			// Drop expired records first; only a storm of distinct failing
-			// keys evicts live ones, and a dropped record costs one retry.
-			now := time.Now()
-			for k, entry := range g.entries {
-				if entry.Due(now) {
-					delete(g.entries, k)
-				}
-			}
-			for k := range g.entries {
-				if len(g.entries) < generationFailureEntries {
-					break
-				}
-				delete(g.entries, k)
-			}
-		}
-		backoff = &cache.Backoff{}
-		g.entries[key] = backoff
-	}
-	backoff.Fail(time.Now(), generationFailureBackoff, generationFailureLimit)
+	g.records.Fail(key, time.Now(), generationFailureBackoff, generationFailureLimit)
 }
 
 func (g *generationFailures) done(key string) {
 	g.mu.Lock()
-	delete(g.entries, key)
+	g.records.Reset(key)
 	g.mu.Unlock()
 }
 
@@ -388,7 +368,7 @@ func (s *Server) serveShared(ctx context.Context, lease *cache.Lease, scope stri
 		// Shared readers never block each other, so identical cacheable
 		// requests on a warm scope would each run upload-pack. One reader
 		// leads the generation; the rest wait and stream its entry.
-		done, lead := s.flights.waitOrLead(scope + "/" + hex.EncodeToString(key))
+		done, lead := s.flights.waitOrLead(responseKey(scope, key))
 		if lead == nil {
 			s.flightWaits.Add(1)
 			started := time.Now()
@@ -469,10 +449,10 @@ func (s *Server) prepareObjects(ctx context.Context, identity string, fetch prot
 	key := s.packCacheKey(identity, fetch, data, snapshot)
 	// A generation is remembered by its response key; a request that has
 	// none — it carries client haves — by a digest of its bytes.
-	failure := generationKey(scope, key)
+	failure := responseKey(scope, key)
 	if key == nil {
 		digest := sha256.Sum256(protocol.FilterRequest(data, protocol.AgentLine))
-		failure = generationKey(scope, digest[:])
+		failure = responseKey(scope, digest[:])
 	}
 	if key != nil {
 		// Warm responses skip the repository gate entirely: pin the scope

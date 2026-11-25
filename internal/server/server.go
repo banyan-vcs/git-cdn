@@ -118,6 +118,7 @@ func New(c config.Config, logger *slog.Logger) (*Server, error) {
 		streams += c.SSH.MaxConnections * sshSessionsPerConnection
 	}
 	s.fanouts.init(streams)
+	s.generations.init()
 	// A soft memory limit makes the collector work harder as the heap
 	// approaches it instead of growing into an out-of-memory kill. It
 	// bounds this process only; child Git processes have their own limits.
