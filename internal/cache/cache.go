@@ -36,7 +36,7 @@ type Store struct {
 	trash    []string
 	cleaning bool
 	// hydrationBackoffs remembers, per scope key, hydrations that failed.
-	hydrationBackoffs map[string]*Backoff
+	hydrationBackoffs Backoffs
 	repack            RepackOptions
 	repackQueue       chan string
 	maintenance       context.Context
@@ -70,7 +70,7 @@ func Open(root string, git *nativegit.Runner, maxBytes int64, options ...RepackO
 	if err != nil {
 		return nil, err
 	}
-	s := &Store{Root: root, Tmp: filepath.Join(root, "tmp"), Git: git, lock: lock, entries: make(map[string]*entry), maxBytes: maxBytes}
+	s := &Store{Root: root, Tmp: filepath.Join(root, "tmp"), Git: git, lock: lock, entries: make(map[string]*entry), maxBytes: maxBytes, hydrationBackoffs: NewBackoffs(hydrationBackoffSources)}
 	s.repack = RepackOptions{PackThreshold: 32, Timeout: 2 * time.Minute}
 	if len(options) > 0 {
 		s.repack = options[0]
