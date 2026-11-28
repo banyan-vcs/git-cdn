@@ -44,7 +44,7 @@ func (s *Server) writeMetrics(w io.Writer) {
 	gauge("gitcdn_active_requests", s.requests.Load().active())
 	gauge("gitcdn_rejected_requests_total", s.rejected.Load())
 	gauge("gitcdn_temp_response_bytes", s.responses.bytes())
-	gauge("gitcdn_temp_response_max_bytes", s.config.MaxTempResponseBytes)
+	gauge("gitcdn_temp_response_max_bytes", s.responses.currentLimit())
 	gauge("gitcdn_pack_cache_hits_total", s.packHits.Load())
 	gauge("gitcdn_pack_cache_stores_total", s.packStores.Load())
 	gauge("gitcdn_response_fanout_subscribers_total", s.fanoutSubs.Load())

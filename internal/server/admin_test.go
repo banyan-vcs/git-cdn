@@ -20,6 +20,9 @@ func adminJSON(t *testing.T, method, url string) (int, map[string]any) {
 	t.Helper()
 	r, err := http.NewRequest(method, url, nil)
 	require.NoError(t, err)
+	if method != http.MethodGet && method != http.MethodHead {
+		r.Header.Set(AdminHeader, "1")
+	}
 	response, err := http.DefaultClient.Do(r)
 	require.NoError(t, err)
 	t.Cleanup(func() { response.Body.Close() })
@@ -164,4 +167,79 @@ func TestReloadAppliesLimitsAndReportsRestartFields(t *testing.T) {
 	require.EqualValues(t, http.StatusBadRequest, status)
 	require.Contains(t, fmt.Sprint(body["error"]), "bogus_field")
 	require.EqualValues(t, 512<<20, s.store.Stats().MaxBytes)
+}
+
+func TestAdminRejectsNonLoopbackHostAndCrossOrigin(t *testing.T) {
+	f := newFixture(t)
+	s, _ := newCDN(t, f, nil)
+	admin := httptest.NewServer(s.AdminHandler())
+	t.Cleanup(admin.Close)
+
+	req, err := http.NewRequest(http.MethodGet, admin.URL+"/status", nil)
+	require.NoError(t, err)
+	req.Host = "evil.example:8081"
+	resp, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	resp.Body.Close()
+	require.EqualValues(t, http.StatusForbidden, resp.StatusCode)
+
+	req, err = http.NewRequest(http.MethodPost, admin.URL+"/drain", nil)
+	require.NoError(t, err)
+	req.Header.Set("Origin", "https://evil.example")
+	req.Header.Set(AdminHeader, "1")
+	resp, err = http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	resp.Body.Close()
+	require.EqualValues(t, http.StatusForbidden, resp.StatusCode)
+	require.False(t, s.Draining())
+
+	req, err = http.NewRequest(http.MethodPost, admin.URL+"/drain", nil)
+	require.NoError(t, err)
+	resp, err = http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	resp.Body.Close()
+	require.EqualValues(t, http.StatusForbidden, resp.StatusCode)
+	require.False(t, s.Draining())
+}
+
+func TestReloadReportAndLiveEffects(t *testing.T) {
+	f := newFixture(t)
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yaml")
+	write := func(extra string) {
+		body := fmt.Sprintf("mode: multi\nlisten: 127.0.0.1:0\ncache_dir: %q\nauth_headers:\n  - x-custom\n  - authorization\n%supstreams:\n  gitlab:\n    url: %q\n",
+			filepath.Join(dir, "caches"), extra, f.origin.URL+"/root")
+		require.NoError(t, os.WriteFile(path, []byte(body), 0600))
+	}
+	write("")
+	c, err := config.Load(path)
+	require.NoError(t, err)
+	s, err := New(c, testlog.New(t))
+	require.NoError(t, err)
+	t.Cleanup(func() { s.Close() })
+	s.SetConfigPath(path)
+	admin := httptest.NewServer(s.AdminHandler())
+	t.Cleanup(admin.Close)
+
+	// Changing only the rate does not emit a ghost max_concurrent_requests
+	// entry, and unsorted/lowercase auth_headers does not trigger a false
+	// restart_required entry.
+	write("max_requests_per_second: 12\nmax_temp_response_bytes: 33554432\nauth_probe_cache_ttl: 2s\n")
+	status, body := adminJSON(t, http.MethodPost, admin.URL+"/reload")
+	require.EqualValues(t, http.StatusOK, status)
+	applied := changeFields(body["applied"])
+	require.Contains(t, applied, "max_requests_per_second")
+	require.NotContains(t, applied, "max_concurrent_requests")
+	require.Empty(t, changeFields(body["restart_required"]))
+
+	// Reloading auth_probe_cache_ttl from 0 to positive starts the janitor.
+	s.probes.mu.Lock()
+	janitorRunning := s.probes.stop != nil
+	s.probes.mu.Unlock()
+	require.True(t, janitorRunning)
+
+	// Metrics reflect the reloaded temp response ceiling.
+	rec := httptest.NewRecorder()
+	s.writeMetrics(rec)
+	require.Contains(t, rec.Body.String(), "gitcdn_temp_response_max_bytes 33554432\n")
 }

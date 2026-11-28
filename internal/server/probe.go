@@ -85,8 +85,18 @@ func (c *probeCache) TTL() time.Duration {
 
 func (c *probeCache) setTTL(ttl time.Duration) {
 	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.ttl == ttl {
+		return
+	}
 	c.ttl = ttl
-	c.mu.Unlock()
+	if c.stop != nil {
+		close(c.stop)
+		c.stop = nil
+	}
+	if ttl > 0 {
+		c.startJanitorLocked()
+	}
 }
 
 // parseProbeTTL maps the configured lifetime to a non-negative duration;
@@ -234,16 +244,24 @@ func (s *Server) rememberProbe(key string, snapshot protocol.Snapshot) {
 // across many repositories, every snapshot stayed in memory until one of
 // those happened, which for one-off repositories was never.
 func (c *probeCache) startJanitor() {
-	if c.ttl <= 0 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.startJanitorLocked()
+}
+
+func (c *probeCache) startJanitorLocked() {
+	if c.ttl <= 0 || c.stop != nil {
 		return
 	}
-	c.stop = make(chan struct{})
+	stop := make(chan struct{})
+	interval := max(c.ttl, time.Second)
+	c.stop = stop
 	go func() {
-		ticker := time.NewTicker(max(c.ttl, time.Second))
+		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 		for {
 			select {
-			case <-c.stop:
+			case <-stop:
 				return
 			case now := <-ticker.C:
 				c.mu.Lock()
@@ -260,8 +278,11 @@ func (c *probeCache) startJanitor() {
 }
 
 func (c *probeCache) stopJanitor() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	if c.stop != nil {
 		close(c.stop)
+		c.stop = nil
 	}
 }
 

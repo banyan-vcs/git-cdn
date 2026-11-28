@@ -67,9 +67,10 @@ func (s *Server) discover(r *http.Request, rt route) (snapshot protocol.Snapshot
 	}
 	defer response.Body.Close()
 	status = response.StatusCode
-	data, err := io.ReadAll(io.LimitReader(response.Body, s.config.MaxRefsBytes+1))
+	maxRefs := s.tune.Load().MaxRefsBytes
+	data, err := io.ReadAll(io.LimitReader(response.Body, maxRefs+1))
 	responseBytes = int64(len(data))
-	if err != nil || int64(len(data)) > s.config.MaxRefsBytes {
+	if err != nil || int64(len(data)) > maxRefs {
 		return protocol.Snapshot{}, nil, fmt.Errorf("%w: oversized or incomplete refs response", errProbeUnusable)
 	}
 	if response.StatusCode != http.StatusOK {
@@ -87,7 +88,7 @@ func (s *Server) discover(r *http.Request, rt route) (snapshot protocol.Snapshot
 	if contentType != "application/x-git-upload-pack-result" {
 		return protocol.Snapshot{}, nil, fmt.Errorf("%w: unexpected content type %q", errProbeUnusable, contentType)
 	}
-	if data, err = decodeBody(data, response.Header.Get("Content-Encoding"), s.config.MaxRefsBytes); err != nil {
+	if data, err = decodeBody(data, response.Header.Get("Content-Encoding"), maxRefs); err != nil {
 		return protocol.Snapshot{}, nil, fmt.Errorf("%w: %v", errProbeUnusable, err)
 	}
 	snapshot, err = protocol.ParseRefs(data)
