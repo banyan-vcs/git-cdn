@@ -394,7 +394,10 @@ func parallel(count int, work func(int) map[string]any) map[string]any {
 }
 
 func (s *suite) dedicatedServer(name, origin string) (base string, stop func()) {
-	config := fmt.Sprintf("mode: multi\nlisten: 127.0.0.1:0\ncache_dir: %q\nupstreams:\n  github:\n    url: %q\n", filepath.Join(s.args.output, name+"-cache"), origin)
+	// No operations endpoint: the suite reads /metrics, and the default
+	// admin port would collide with a node running on the host or with
+	// another dedicated server.
+	config := fmt.Sprintf("mode: multi\nlisten: 127.0.0.1:0\nadmin_listen: \"\"\ncache_dir: %q\nupstreams:\n  github:\n    url: %q\n", filepath.Join(s.args.output, name+"-cache"), origin)
 	configPath := filepath.Join(s.args.output, name+".yaml")
 	must(os.WriteFile(configPath, []byte(config), 0600))
 	logPath := filepath.Join(s.args.output, name+".log")
