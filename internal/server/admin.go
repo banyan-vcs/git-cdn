@@ -3,14 +3,20 @@ package server
 import (
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"reflect"
+	"sort"
 	"time"
 
 	"gitlab.com/banyan-vcs/git-cdn/internal/buildinfo"
 	"gitlab.com/banyan-vcs/git-cdn/internal/cache"
 	"gitlab.com/banyan-vcs/git-cdn/internal/config"
 )
+
+// AdminHeader is required on mutating admin requests so a browser cannot
+// trigger drain, undrain or reload with a cross-site simple POST.
+const AdminHeader = "X-GitCDN-Admin"
 
 // Draining reports whether the node rejects new work. In-flight transfers
 // keep running; both frontends consult this before admitting a request.
@@ -69,7 +75,9 @@ func (s *Server) ApplyConfig(next config.Config) (applied, restart []ConfigChang
 		// A whole fresh limiter: the token bucket restarts full and
 		// in-flight requests finish on the one they acquired.
 		s.requests.Store(newRequestLimiter(next.MaxConcurrentRequests, next.MaxRequestsPerSecond))
-		applied = append(applied, change("max_concurrent_requests", concurrency, next.MaxConcurrentRequests))
+		if next.MaxConcurrentRequests != concurrency {
+			applied = append(applied, change("max_concurrent_requests", concurrency, next.MaxConcurrentRequests))
+		}
 		if next.MaxRequestsPerSecond != rate {
 			applied = append(applied, change("max_requests_per_second", rate, next.MaxRequestsPerSecond))
 		}
@@ -125,7 +133,8 @@ func (s *Server) restartChanges(next config.Config) []ConfigChange {
 	changed("git_binary", old.GitBinary, next.GitBinary)
 	changed("upstream", old.Upstream, next.Upstream)
 	changed("upstreams", old.Upstreams, next.Upstreams)
-	changed("auth_headers", old.AuthHeaders, next.AuthHeaders)
+	changed("auth_headers", old.AuthHeaders, normalizeHeaders(next.AuthHeaders))
+	changed("max_concurrent_requests", old.MaxConcurrentRequests, next.MaxConcurrentRequests)
 	changed("max_response_bytes", old.MaxResponseBytes, next.MaxResponseBytes)
 	changed("repack_pack_threshold", old.RepackPackThreshold, next.RepackPackThreshold)
 	changed("repack_timeout", old.RepackTimeout, next.RepackTimeout)
@@ -163,11 +172,25 @@ func formatValue(v any) string {
 	return fmt.Sprintf("%v", value.Interface())
 }
 
+func normalizeHeaders(headers []string) []string {
+	if len(headers) == 0 {
+		return nil
+	}
+	out := make([]string, len(headers))
+	for i, h := range headers {
+		out[i] = http.CanonicalHeaderKey(h)
+	}
+	sort.Strings(out)
+	return out
+}
+
 // AdminHandler serves the node operations API: live status, the cache
 // scopes, drain control and configuration reload. It belongs on the
 // loopback-only admin listener and carries no authentication — the
 // configuration rejects a non-loopback admin_listen for exactly that
-// reason.
+// reason. Requests must still carry a loopback Host, no Origin header, and
+// X-GitCDN-Admin on mutating methods so a browser cannot reach it via DNS
+// rebinding or a cross-site simple POST.
 func (s *Server) AdminHandler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /status", s.adminStatus)
@@ -175,7 +198,40 @@ func (s *Server) AdminHandler() http.Handler {
 	mux.HandleFunc("POST /drain", s.adminDrain)
 	mux.HandleFunc("POST /undrain", s.adminUndrain)
 	mux.HandleFunc("POST /reload", s.adminReload)
-	return mux
+	return adminGuard(mux)
+}
+
+func adminGuard(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !isLoopbackHost(r.Host) {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "admin host must be loopback"})
+			return
+		}
+		if r.Header.Get("Origin") != "" {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "cross-origin admin request refused"})
+			return
+		}
+		if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Header.Get(AdminHeader) == "" {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "missing " + AdminHeader + " header"})
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func isLoopbackHost(hostport string) bool {
+	if hostport == "" {
+		return false
+	}
+	host := hostport
+	if h, _, err := net.SplitHostPort(hostport); err == nil {
+		host = h
+	}
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 type adminCache struct {

@@ -371,8 +371,13 @@ func (s *Store) SetMaxBytes(maxBytes int64) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	previous := s.maxBytes
 	s.maxBytes = maxBytes
-	return s.makeRoomLocked(0)
+	if err := s.makeRoomLocked(0); err != nil {
+		s.maxBytes = previous
+		return err
+	}
+	return nil
 }
 
 func digest(s string) bool {

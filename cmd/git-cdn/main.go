@@ -22,6 +22,11 @@ func newRootCommand() *cobra.Command {
 		SilenceUsage: true,
 	}
 	root.AddCommand(newServeCommand())
+	root.AddCommand(newStatusCommand())
+	root.AddCommand(newScopesCommand())
+	root.AddCommand(newDrainCommand())
+	root.AddCommand(newUndrainCommand())
+	root.AddCommand(newReloadCommand())
 	root.AddCommand(newVersionCommand())
 	return root
 }
