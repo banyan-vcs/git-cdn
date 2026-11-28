@@ -92,6 +92,9 @@ func newTuning(c config.Config) *Tuning {
 // shares it with the HTTP side.
 func (s *Server) CurrentTuning() Tuning { return *s.tune.Load() }
 
+// ActiveRequests counts the requests currently holding an admission slot.
+func (s *Server) ActiveRequests() int { return s.requests.Load().active() }
+
 func New(c config.Config, logger *slog.Logger) (*Server, error) {
 	if logger == nil {
 		logger = slog.Default()
