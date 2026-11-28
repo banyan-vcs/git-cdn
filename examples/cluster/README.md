@@ -15,6 +15,13 @@ HTTP 和 SSH 在同一个实例上：git-cdn 本来就是单进程双协议，�
 前端共用同一份缓存。要独立扩缩两组时，把 compose 里的 `node` 服务拆成两份、
 各挂一份去掉 `ssh:` 段或只留 `ssh:` 段的配置即可。
 
+## 集群首页
+
+起集群后浏览器打开 `http://127.0.0.1:8080/`（或你的域名）：介绍、按当前地址生成的
+clone 命令、以及监控区——直连 Prometheus 即时查询（每 5 秒刷新；带 metrics profile
+起才有数据，否则给出起法提示）。首页只占 `/` 和 `/index.html` 两个精确路径，git
+路由不受影响。
+
 ## 约定
 
 - 宿主 SSH 键烘焙进节点镜像（`keys/node/`），所有实例对客户端呈现同一身份——
@@ -89,7 +96,8 @@ git config --global url."http://git-cdn.example.com/".insteadOf "https://github.
 ## 查看存储与指标
 
 每个实例的 `/metrics` 在内部网络的 8080 上（traefik 只对外分发 80→HTTP、
-22→SSH）；聚合计数（`cache_entries`、`cache_bytes`、`repository_count`）从这里取，
+22→SSH）；聚合计数（`gitcdn_cache_entries`、`gitcdn_cache_bytes`、
+`gitcdn_repositories`）从这里取，
 过 LB 的 `/metrics` 会轮到随机实例。具体 scope 在实例的缓存卷里：
 
 ```sh
@@ -101,7 +109,8 @@ docker compose exec --index=1 node ls /var/lib/git-cdn/caches/repos/
 
 要常驻采集就带上 metrics profile，Prometheus 按容器名抓每个实例，
 UI 和外部 Grafana 的接入点在 `127.0.0.1:19090`（`PROM_PORT` 可改），
-时序数据保留 15 天：
+时序数据保留 15 天。首页默认连 19090；改过 `PROM_PORT` 就带
+`?prom=<端口>` 打开首页，监控区才连得上：
 
 ```sh
 docker compose --profile metrics up -d --build --wait --scale node=2
@@ -138,4 +147,5 @@ docker compose --profile metrics up -d --build --wait --scale node=2
 | `node.yaml` / `node.offline.yaml` | 实例配置（github 单站点 / 内置 origin），`GIT_CDN_NODE_CONFIG` 切换 |
 | `prometheus.yml` | 按容器名抓每个 node 实例（metrics profile 用） |
 | `gen-keys.sh` | 生成/重生成全部键材料和 known_hosts |
+| `homepage/` | 集群首页：介绍、按访问地址生成的 clone 命令、直连 Prometheus 的监控区 |
 | `keys/`、`origin_known_hosts`、`client_known_hosts` | 生成的键与信任文件（gitignore，不入库） |
