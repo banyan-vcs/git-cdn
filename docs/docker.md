@@ -84,6 +84,12 @@ docker compose exec -T git-cdn git-cdn drain --wait
 
 See [cli.md](cli.md) for the full set.
 
+Docker's stop timeout defaults to 10 seconds, shorter than the 15 the
+daemon gives transfers still running when it is stopped, so the Compose
+files set `stop_grace_period: 30s`. With plain `docker run`, pass
+`--stop-timeout` above 15: without it the container is killed before the
+grace ends, and nothing is logged.
+
 `docker compose down -v` deletes cache and SSH identity; use it only for an intentional reset. Clients then need to trust the replacement host key. Multiple replicas cannot use the same cache volume because it has an exclusive process lock. Bind-mounted state requires permissions for UID/GID 10001.
 
 Health is checked at `/healthz`. The root filesystem is read-only, `/tmp` is tmpfs, and the init/exec entrypoint forwards shutdown signals. Local config and credential files are excluded from the build context.

@@ -45,6 +45,10 @@ type Server struct {
 	probes           probeFlights
 	authFailures     authThrottle
 	outboundProxy    *url.URL
+	// sessions counts the channels being served and live joins them; a
+	// drain waits for these rather than for connections.
+	sessions int
+	live     sync.WaitGroup
 }
 
 func New(c config.Config, backend *server.Server, options ...Option) (*Server, error) {
@@ -121,7 +125,9 @@ func (s *Server) Serve(listener net.Listener) error {
 	}
 }
 
-func (s *Server) Close() error {
+// Close stops accepting, closes every connection and waits for their
+// handlers to return.
+func (s *Server) Close() {
 	s.mu.Lock()
 	s.closed = true
 	for conn := range s.connections {
@@ -129,24 +135,58 @@ func (s *Server) Close() error {
 	}
 	s.mu.Unlock()
 	s.workers.Wait()
-	return nil
 }
 
-// Drain waits up to grace for existing connections to finish on their own
-// and then closes whatever remains. The listener must already be closed,
-// so nothing new arrives while it waits. Without it a stop signal cut every
-// running clone at once while HTTP responses still had their own window.
-func (s *Server) Drain(grace time.Duration) {
+// Drain waits up to grace for running sessions to finish on their own and
+// then closes every connection. It reports the sessions still running
+// when the grace passed, the work the close cut. The listener must
+// already be closed, so nothing new arrives while it waits. It waits for
+// sessions, not for connections: one whose work is done has nothing left
+// to give grace to, and an idle multiplexing client would otherwise hold
+// the whole window.
+func (s *Server) Drain(grace time.Duration) int {
+	// From here on no session is admitted: nothing may join the group
+	// waited on below, and a connection the listener hands over before
+	// its close takes effect is closed instead of served.
+	s.mu.Lock()
+	s.closed = true
+	s.mu.Unlock()
 	done := make(chan struct{})
 	go func() {
-		s.workers.Wait()
+		s.live.Wait()
 		close(done)
 	}()
+	cut := 0
 	select {
 	case <-done:
 	case <-time.After(grace):
+		s.mu.Lock()
+		cut = s.sessions
+		s.mu.Unlock()
 	}
 	s.Close()
+	return cut
+}
+
+// admitSession counts a session channel for the drain. It refuses once a
+// drain began: nothing may join the group Drain waits on, and the session
+// would be refused at its exec anyway.
+func (s *Server) admitSession() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return false
+	}
+	s.live.Add(1)
+	s.sessions++
+	return true
+}
+
+func (s *Server) endSession() {
+	s.mu.Lock()
+	s.sessions--
+	s.mu.Unlock()
+	s.live.Done()
 }
 
 // errIdleSession cancels a connection that stayed silent for longer than
@@ -334,15 +374,24 @@ func (s *Server) handle(conn net.Conn) {
 			channel.Reject(ssh.ResourceShortage, "session capacity exceeded")
 			continue
 		}
+		if !s.admitSession() {
+			channel.Reject(ssh.ResourceShortage, "node is draining")
+			<-active
+			continue
+		}
 		ch, requests, err := channel.Accept()
 		if err != nil {
+			s.endSession()
 			<-active
 			continue
 		}
 		sessions.Add(1)
 		go func() {
 			defer sessions.Done()
-			defer func() { <-active }()
+			defer func() {
+				<-active
+				s.endSession()
+			}()
 			s.session(ctx, ch, requests, client.User(), password, sessionScope{peer: peer, clock: clock})
 		}()
 	}

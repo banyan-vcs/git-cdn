@@ -164,18 +164,44 @@ func TestDrainWaitsThenCloses(t *testing.T) {
 	s.connections[session] = true
 	released := make(chan struct{})
 	s.workers.Add(1)
+	require.True(t, s.admitSession(), "the session was not counted for the drain")
 	go func() {
 		defer s.workers.Done()
 		defer close(released)
 		session.Read(make([]byte, 1)) // returns once the connection closes
 	}()
 	started := time.Now()
-	s.Drain(40 * time.Millisecond)
+	require.Equal(t, 1, s.Drain(40*time.Millisecond), "the drain did not report the session the grace ran out on")
 	require.GreaterOrEqual(t, time.Since(started), 40*time.Millisecond, "drain did not wait for the grace period")
 	select {
 	case <-released:
 	case <-time.After(5 * time.Second):
 		require.FailNow(t, "test failed", "a session outliving the grace period was not closed")
+	}
+	require.False(t, s.admitSession(), "a session was admitted after the drain began")
+}
+
+// A connection without a running session has nothing to give grace to:
+// closing it does not cut work, and waiting for it would hold the drain
+// for the whole window.
+func TestDrainDoesNotWaitForAnIdleConnection(t *testing.T) {
+	s := &Server{logger: slog.Default(), connections: map[net.Conn]bool{}}
+	_, idle := net.Pipe()
+	s.connections[idle] = true
+	closed := make(chan struct{})
+	s.workers.Add(1)
+	go func() {
+		defer s.workers.Done()
+		defer close(closed)
+		idle.Read(make([]byte, 1)) // returns once the connection closes
+	}()
+	started := time.Now()
+	require.Zero(t, s.Drain(time.Hour), "an idle connection counted as cut work")
+	require.Less(t, time.Since(started), 30*time.Second, "drain waited for an idle connection")
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "test failed", "the idle connection was not closed")
 	}
 }
 

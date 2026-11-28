@@ -54,6 +54,15 @@ systemctl restart git-cdn   # or whatever the deployment uses
 
 `undrain` reverses the mark for a node that stays up.
 
+A stop signal — `SIGTERM`, what `systemctl stop` and `docker stop` send —
+gives what is still running 15 seconds to finish, on both frontends, then
+closes what is left and logs a WARN with the number it cut. On Linux the
+HTTP window reaches further than the handler: a response that is written
+but not yet received by a slow client is waited for as well, since in a
+container the network leaves with the process. On other systems the kernel
+goes on sending in the background once the process is gone. Draining first
+is still the cleaner path — nothing has to be cut when the signal arrives.
+
 ## Reload
 
 `reload` re-reads the YAML the node started from and applies the
