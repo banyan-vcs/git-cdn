@@ -1,15 +1,18 @@
 package sshproxy
 
 import (
+	"bufio"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/pem"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -247,6 +250,101 @@ func TestSSHCloneWarmReuseAndLazyUpdate(t *testing.T) {
 	f.git(t, "", "clone", "--quiet", f.base, third)
 	_, _, hydrations = f.server.Stats()
 	require.EqualValues(t, 2, hydrations)
+}
+
+// A ref advertisement past max_refs_bytes does not fail the session: the
+// client gets it whole and talks to the origin from there, as over HTTP.
+func TestSSHClonePassesOnWhenRefsExceedTheLimit(t *testing.T) {
+	// The capability advertisement stays under the limit; the ls-refs
+	// answer for a hundred tags does not.
+	f := newSSHFixture(t, func(c *config.Config) { c.MaxRefsBytes = 4096 })
+	for i := range 100 {
+		gitFixture(t, f.work, "tag", fmt.Sprintf("v%03d", i))
+	}
+	gitFixture(t, f.work, "push", "-q", f.repo, "--tags")
+
+	first := filepath.Join(t.TempDir(), "first")
+	f.git(t, "", "clone", "--quiet", f.base, first)
+	require.Equal(t, gitFixture(t, f.work, "rev-parse", "HEAD"), gitFixture(t, first, "rev-parse", "origin/main"))
+	local, forwarded, _ := f.server.Stats()
+	require.Zero(t, local, "a session passed on was counted as served locally")
+	require.Positive(t, forwarded)
+}
+
+// pktLine frames one protocol v2 line.
+func pktLine(line string) string {
+	return fmt.Sprintf("%04x%s", len(line)+4, line)
+}
+
+// readToFlush reads pkt-lines from r up to and including a flush packet.
+func readToFlush(t *testing.T, r io.Reader) {
+	t.Helper()
+	for {
+		header := make([]byte, 4)
+		_, err := io.ReadFull(r, header)
+		require.NoError(t, err)
+		n, err := strconv.ParseUint(string(header), 16, 16)
+		require.NoError(t, err)
+		if n == 0 {
+			return
+		}
+		_, err = io.CopyN(io.Discard, r, int64(n-4))
+		require.NoError(t, err)
+	}
+}
+
+// A client that stops reading is cut by the write idle timeout, not left
+// until the request deadline: once the SSH window is full, a write waits
+// inside the library, where the socket's write deadline never fires.
+func TestSSHClientThatStopsReadingIsCutByTheWriteIdleTimeout(t *testing.T) {
+	f := newSSHFixture(t, func(c *config.Config) { c.WriteIdleTimeout = "300ms" })
+	// A response past the client's 2 MiB channel window, of data that does
+	// not compress.
+	random := make([]byte, 3<<20)
+	_, err := rand.Read(random)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(f.work, "big"), random, 0600))
+	gitFixture(t, f.work, "add", "big")
+	gitFixture(t, f.work, "commit", "-q", "-m", "big")
+	gitFixture(t, f.work, "push", "-q", f.repo, "main")
+
+	address, _, _ := strings.Cut(strings.TrimPrefix(f.base, "ssh://git@"), "/")
+	callback, err := knownhosts.New(f.known)
+	require.NoError(t, err)
+	client, err := ssh.Dial("tcp", address, &ssh.ClientConfig{User: "git", Auth: []ssh.AuthMethod{ssh.Password("fixture-token")}, HostKeyCallback: callback, Timeout: 5 * time.Second})
+	require.NoError(t, err)
+	defer client.Close()
+	session, err := client.NewSession()
+	require.NoError(t, err)
+	defer session.Close()
+	require.NoError(t, session.Setenv("GIT_PROTOCOL", "version=2"))
+	// The pipes have to be in place before Start, which wires the ones
+	// left unset to discarding buffers.
+	stdout, err := session.StdoutPipe()
+	require.NoError(t, err)
+	stdin, err := session.StdinPipe()
+	require.NoError(t, err)
+	require.NoError(t, session.Start("git-upload-pack 'Group/Repo.git'"))
+	// What git does up to the pack: the advertisement, one ls-refs, then a
+	// fetch for the tip.
+	reader := bufio.NewReader(stdout)
+	readToFlush(t, reader)
+	fmt.Fprint(stdin, pktLine("command=ls-refs\n")+"0001"+pktLine("symrefs\n")+"0000")
+	readToFlush(t, reader)
+	fmt.Fprint(stdin, pktLine("command=fetch\n")+"0001"+pktLine("want "+gitFixture(t, f.work, "rev-parse", "HEAD")+"\n")+pktLine("done\n")+"0000")
+	require.NoError(t, stdin.Close())
+
+	// Nothing reads the pack from here on.
+	started := time.Now()
+	done := make(chan error, 1)
+	go func() { done <- session.Wait() }()
+	select {
+	case err := <-done:
+		require.Error(t, err, "a client that stopped reading got a clean exit")
+	case <-time.After(15 * time.Second):
+		t.Fatal("a client that stopped reading kept its session until the request deadline")
+	}
+	require.Less(t, time.Since(started), 10*time.Second)
 }
 
 func TestSSHShallowCloneAndRevocation(t *testing.T) {

@@ -28,7 +28,13 @@ go build -o bin/git-cdn ./cmd/git-cdn
 
 HTTP and SSH run together. `ssh.listen` defaults to loopback port 2222, `ssh.max_connections` to 16, and `ssh.allowed_users` to `[git]`. Upstream `user` overrides the incoming SSH username; omitting it forwards an allowed incoming username. Each connection accepts at most four session channels. A 15-second handshake bound, the request deadline and the configured write idle timeout bound transport use.
 
+A connection that completes the handshake must send its first exec within 15 seconds; keepalives do not extend that. The proxy accepts any password locally and the origin judges it, so without this bound a client that stays silent could hold every connection slot until the request deadline. The close is logged with the source address. A master connection warmed up by hand with `ssh -MN` sends no exec and is closed the same way; connections opened by `ControlMaster=auto`, and masters left behind by `ControlPersist`, have sent one and stay.
+
+Connections turned away at the door — past `ssh.max_connections`, or from an address the authentication throttle blocks — are counted in `gitcdn_ssh_refused_connections_total` on `/metrics` and logged at most once every ten seconds per reason, with the number folded in between.
+
 Over SSH, `request_timeout` is a deadline on silence, not on age. Every byte read from or written to the connection restarts it, and client keepalives count; while the CDN hydrates or packs on the session's behalf — which produces no traffic — the clock stands still, because that work has its own deadlines. A clone of a large repository on a slow link is therefore not cut at a fixed age, and a client that goes silent is disconnected after the timeout.
+
+`write_idle_timeout` bounds each write to the client, as it does over HTTP. A client that stops reading is disconnected once one write has waited that long, instead of holding the session until `request_timeout`.
 
 On a stop signal the SSH listener closes first and running sessions get fifteen seconds to finish, the same window HTTP responses get; what is still running then is closed. Origin connections follow `upstream_proxy` like every other origin connection (see [Configuration](configuration.md#outbound-proxy-and-private-ca)).
 

@@ -49,6 +49,8 @@ type Server struct {
 	// drain waits for these rather than for connections.
 	sessions int
 	live     sync.WaitGroup
+	// refusals folds the warnings for connections turned away at the door.
+	refusals logWindow
 }
 
 func New(c config.Config, backend *server.Server, options ...Option) (*Server, error) {
@@ -70,7 +72,7 @@ func New(c config.Config, backend *server.Server, options ...Option) (*Server, e
 		return nil, fmt.Errorf("invalid SSH host key")
 	}
 	g := backend.NativeGit()
-	s := &Server{cfg: c, backend: backend, git: g, signer: signer, slots: make(chan struct{}, c.SSH.MaxConnections), connections: map[net.Conn]bool{}, logger: slog.Default()}
+	s := &Server{cfg: c, backend: backend, git: g, signer: signer, slots: make(chan struct{}, c.SSH.MaxConnections), connections: map[net.Conn]bool{}, logger: slog.Default(), refusals: logWindow{window: refusalLogWindow}}
 	if c.UpstreamProxy != "" {
 		// Validated by the configuration loader.
 		s.outboundProxy, _ = url.Parse(c.UpstreamProxy)
@@ -102,7 +104,7 @@ func (s *Server) Serve(listener net.Listener) error {
 		// A source address blocked for repeated password failures is
 		// closed before the handshake: it never reaches the origin.
 		if peer, _, err := net.SplitHostPort(conn.RemoteAddr().String()); err == nil && s.authFailures.blocked(peer) {
-			s.logger.Warn("SSH connection refused by authentication throttle", "remote_ip", peer)
+			s.refuse(peer, "SSH connection refused by authentication throttle")
 			conn.Close()
 			continue
 		}
@@ -120,9 +122,57 @@ func (s *Server) Serve(listener net.Listener) error {
 			go s.handle(conn)
 		default:
 			s.mu.Unlock()
+			peer, _, _ := net.SplitHostPort(conn.RemoteAddr().String())
+			s.refuse(peer, "SSH connection refused: connection limit reached", slog.Int("max_connections", cap(s.slots)))
 			conn.Close()
 		}
 	}
+}
+
+// refusalLogWindow is how often one reason for turning a connection away
+// is logged while it keeps happening.
+const refusalLogWindow = 10 * time.Second
+
+// refuse counts a connection turned away at the door and warns about it
+// no more than once per window for that reason, with the number folded
+// since. A saturated limit, or a throttled source retrying in a loop,
+// would otherwise write a line per attempt; the count stays exact in the
+// metric.
+func (s *Server) refuse(peer, message string, attrs ...slog.Attr) {
+	s.backend.RecordSSHRefusal()
+	folded, ok := s.refusals.allow(message, time.Now())
+	if !ok {
+		return
+	}
+	if folded > 0 {
+		attrs = append(attrs, slog.Uint64("suppressed", folded))
+	}
+	attrs = append(attrs, slog.String("remote_ip", peer))
+	s.logger.LogAttrs(context.Background(), slog.LevelWarn, message, attrs...)
+}
+
+// logWindow folds repeats of a key: the first pass in a window is allowed
+// and reports how many were folded since the previous allowed one.
+type logWindow struct {
+	mu     sync.Mutex
+	window time.Duration
+	last   map[string]time.Time
+	folded map[string]uint64
+}
+
+func (w *logWindow) allow(key string, now time.Time) (folded uint64, ok bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if last, seen := w.last[key]; seen && now.Before(last.Add(w.window)) {
+		w.folded[key]++
+		return 0, false
+	}
+	if w.last == nil {
+		w.last, w.folded = make(map[string]time.Time), make(map[string]uint64)
+	}
+	w.last[key] = now
+	folded, w.folded[key] = w.folded[key], 0
+	return folded, true
 }
 
 // Close stops accepting, closes every connection and waits for their
@@ -356,6 +406,20 @@ func (s *Server) handle(conn net.Conn) {
 	clock.mu.Unlock()
 	clock.ready.Store(true)
 	clock.extend()
+	gotExec := make(chan struct{})
+	var markExec sync.Once
+	onExec := func() { markExec.Do(func() { close(gotExec) }) }
+	grace := currentPreExecGrace()
+	go func() {
+		timer := time.NewTimer(grace)
+		defer timer.Stop()
+		select {
+		case <-gotExec:
+		case <-ctx.Done():
+		case <-timer.C:
+			cancel(errPreExecTimeout)
+		}
+	}()
 	go func() {
 		for request := range requests {
 			request.Reply(request.Type == "keepalive@openssh.com", nil)
@@ -392,18 +456,42 @@ func (s *Server) handle(conn net.Conn) {
 				<-active
 				s.endSession()
 			}()
-			s.session(ctx, ch, requests, client.User(), password, sessionScope{peer: peer, clock: clock})
+			s.session(ctx, ch, requests, client.User(), password, sessionScope{peer: peer, clock: clock, onExec: onExec, cancel: cancel})
 		}()
 	}
 	cancel(nil)
 	sessions.Wait()
+	if errors.Is(context.Cause(ctx), errPreExecTimeout) {
+		// The client authenticated locally and then never asked for
+		// anything: say why it is gone, at most once per connection.
+		s.logger.InfoContext(base, "SSH connection closed without an exec", "reason", "pre_exec_grace", "remote_ip", peer, "grace_ms", grace.Milliseconds())
+	}
 }
 
+// preExecGrace bounds how long a post-handshake connection may hold a slot
+// before sending its first exec request. Without it, a client that passes
+// the local password check and stays silent (or sends keepalives) could
+// occupy max_connections until request_timeout. Stored atomically so tests
+// can shorten it without racing background handlers.
+var preExecGrace atomic.Int64
+
+func currentPreExecGrace() time.Duration {
+	if ns := preExecGrace.Load(); ns > 0 {
+		return time.Duration(ns)
+	}
+	return 15 * time.Second
+}
+
+var errPreExecTimeout = errors.New("SSH connection sent no exec within grace")
+
 // sessionScope carries what an exec needs from its connection: the source
-// address for the authentication throttle and the activity clock.
+// address for the authentication throttle, the activity clock, the
+// first-exec signal and the session's cancel.
 type sessionScope struct {
-	peer  string
-	clock *sessionClock
+	peer   string
+	clock  *sessionClock
+	onExec func()
+	cancel context.CancelCauseFunc
 }
 
 type gitCommand struct {
@@ -472,7 +560,8 @@ func (s *Server) route(user, repo string) (*origin, error) {
 		site = "ssh:" + id
 		repo = path
 	}
-	o, err := makeOrigin(*settings, user, repo, s.git, s.cfg.MaxCacheBytes, s.outboundProxy)
+	// The cache ceiling is read per session: a reload may have moved it.
+	o, err := makeOrigin(*settings, user, repo, s.git, s.backend.MaxCacheBytes(), s.outboundProxy)
 	if err != nil {
 		return nil, err
 	}
@@ -503,6 +592,9 @@ func (s *Server) session(ctx context.Context, ch ssh.Channel, requests <-chan *s
 			request.Reply(allowed, nil)
 		case "exec":
 			var exec struct{ Command string }
+			if scope.onExec != nil {
+				scope.onExec()
+			}
 			if ssh.Unmarshal(request.Payload, &exec) != nil {
 				request.Reply(false, nil)
 				return
@@ -547,7 +639,8 @@ func (s *Server) session(ctx context.Context, ch ssh.Channel, requests <-chan *s
 func (s *Server) execute(ctx context.Context, ch ssh.Channel, o *origin, password []byte, command gitCommand, version string, scope sessionScope) (code uint32) {
 	ctx = logging.WithLogger(ctx, s.logger.With("transport", "ssh", "repository", command.repo, "command", command.name, "upstream_host", o.settings.Address))
 	started := time.Now()
-	output := &countingChannel{Channel: ch}
+	tune := s.backend.CurrentTuning()
+	output := &countingChannel{Channel: ch, idle: tune.WriteIdleTimeout, cancel: scope.cancel}
 	ch = output
 	cacheStatus := "NONE"
 	packCacheHit := false
@@ -579,23 +672,32 @@ func (s *Server) execute(ctx context.Context, ch ssh.Channel, o *origin, passwor
 	stderrDone := make(chan struct{})
 	go func() { io.Copy(ch.Stderr(), origin.err); close(stderrDone) }()
 	defer func() { origin.close(); <-stderrDone }()
-	passthrough := func(input []byte) uint32 {
+	// passOn hands the session to the origin from here. output, when
+	// given, was already read from the origin for the client; input was
+	// already read from the client for the origin.
+	passOn := func(input, output []byte) uint32 {
 		cacheStatus = "BYPASS"
-		return s.proxy(ch, origin, input, nil)
+		return s.proxy(ch, origin, input, output)
 	}
 	if command.name != "git-upload-pack" || !protocol.IsV2(version) {
-		return passthrough(nil)
+		return passOn(nil, nil)
 	}
-	tune := s.backend.CurrentTuning()
+	// A message past max_refs_bytes goes to the client whole and the
+	// session is passed on, the way the HTTP frontend answers a refs
+	// response it will not parse.
 	advertisement, err := readMessage(origin.out, tune.MaxRefsBytes)
 	if err != nil {
+		if errors.Is(err, errMessageTooLarge) {
+			logging.Logger(ctx, s.logger).InfoContext(ctx, "SSH session forwarded", "reason", "oversized_refs")
+			return passOn(nil, advertisement)
+		}
 		return 1
 	}
 	if _, err := ch.Write(advertisement); err != nil {
 		return 1
 	}
 	if !bytes.Contains(advertisement, []byte("version 2\n")) {
-		return passthrough(nil)
+		return passOn(nil, nil)
 	}
 	for {
 		data, err := readBoundedMessage(ch, tune.MaxRequestBytes, protocol.MaxCommandPackets)
@@ -615,6 +717,10 @@ func (s *Server) execute(ctx context.Context, ch ssh.Channel, o *origin, passwor
 			}
 			response, err := readMessage(origin.out, tune.MaxRefsBytes)
 			if err != nil {
+				if errors.Is(err, errMessageTooLarge) {
+					logging.Logger(ctx, s.logger).InfoContext(ctx, "SSH session forwarded", "reason", "oversized_refs")
+					return passOn(nil, response)
+				}
 				return 1
 			}
 			if _, err := ch.Write(response); err != nil {
@@ -623,14 +729,14 @@ func (s *Server) execute(ctx context.Context, ch ssh.Channel, o *origin, passwor
 			continue
 		}
 		if fetch.Command != "fetch" || !fetch.Supported || !fetch.Done || len(fetch.Wants) == 0 {
-			return passthrough(data)
+			return passOn(data, nil)
 		}
 		refs, err := s.sharedRefs(ctx, o, password, tune.AuthTimeout)
 		if err != nil || !refs.Allows(fetch.Wants) {
 			if err == nil {
 				logging.Logger(ctx, s.logger).InfoContext(ctx, "SSH fetch forwarded", "reason", "unadvertised_oid")
 			}
-			return passthrough(data)
+			return passOn(data, nil)
 		}
 		// Hydration and packing produce no traffic while they run; the
 		// connection clock stands still for them and they answer to their
@@ -647,7 +753,7 @@ func (s *Server) execute(ctx context.Context, ch ssh.Channel, o *origin, passwor
 			scope.clock.touch()
 		}
 		if err != nil {
-			return passthrough(data)
+			return passOn(data, nil)
 		}
 		s.local.Add(1)
 		cacheStatus = status
@@ -663,12 +769,28 @@ func (s *Server) execute(ctx context.Context, ch ssh.Channel, o *origin, passwor
 	}
 }
 
+// errClientStalled ends a session whose client accepted no data for a
+// whole write idle timeout.
+var errClientStalled = errors.New("SSH client stopped reading")
+
+// countingChannel counts the bytes a session sends its client and bounds
+// each write by the write idle timeout. The transport's write deadline
+// does not reach this wait: a client that stops reading fills the SSH
+// window, and the channel's Write then blocks inside the library for a
+// window adjustment, not on the socket. Cancelling the session closes the
+// connection, which frees the write.
 type countingChannel struct {
 	ssh.Channel
-	bytes int64
+	bytes  int64
+	idle   time.Duration
+	cancel context.CancelCauseFunc
 }
 
 func (c *countingChannel) Write(p []byte) (int, error) {
+	if c.idle > 0 && c.cancel != nil {
+		timer := time.AfterFunc(c.idle, func() { c.cancel(errClientStalled) })
+		defer timer.Stop()
+	}
 	n, err := c.Channel.Write(p)
 	c.bytes += int64(n)
 	return n, err

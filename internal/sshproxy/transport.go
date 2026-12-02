@@ -22,6 +22,13 @@ import (
 	"golang.org/x/crypto/ssh/knownhosts"
 )
 
+// isSSHAuthFailure distinguishes a rejected credential from a transport or
+// handshake error (EOF, timeout, MaxStartups drop, algorithm mismatch) so
+// origin instability does not trip the authentication throttle.
+func isSSHAuthFailure(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "unable to authenticate")
+}
+
 type origin struct {
 	settings       config.SSHUpstream
 	user, repo     string
@@ -82,9 +89,11 @@ func (o *origin) open(ctx context.Context, password []byte, command gitCommand, 
 		if errors.Is(err, errHostKeyCheck) {
 			return nil, &originError{message: "origin SSH host key check failed", reason: "ssh_host_key", cause: err}
 		}
-		return nil, &originError{message: "origin SSH password authentication failed", reason: "ssh_authentication", cause: err}
+		if isSSHAuthFailure(err) {
+			return nil, &originError{message: "origin SSH password authentication failed", reason: "ssh_authentication", cause: err}
+		}
+		return nil, &originError{message: "origin SSH handshake failed", reason: "ssh_handshake", cause: err}
 	}
-	conn.SetDeadline(time.Time{})
 	client := ssh.NewClient(cc, chans, requests)
 	session, err := client.NewSession()
 	if err != nil {
@@ -122,6 +131,7 @@ func (o *origin) open(ctx context.Context, password []byte, command gitCommand, 
 		client.Close()
 		return nil, &originError{message: "origin Git command rejected", reason: "ssh_exec", cause: err}
 	}
+	conn.SetDeadline(time.Time{})
 	return &originSession{client: client, session: session, in: in, out: out, err: stderr, stop: stop}, nil
 }
 
