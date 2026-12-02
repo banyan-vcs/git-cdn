@@ -40,6 +40,7 @@ type Store struct {
 	// siteRequests counts the fetches served per site since the process
 	// started; the scopes themselves are counted through their entries.
 	siteRequests  map[string]int64
+	outbound      Outbound
 	repack        RepackOptions
 	repackQueue   chan string
 	maintenance   context.Context
