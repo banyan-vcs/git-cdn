@@ -131,6 +131,8 @@ func (s *Store) maintain() {
 				s.mu.Lock()
 				e.cancelMaint = nil
 				s.mu.Unlock()
+				// Release as maintenance: a no-op geometric repack is not
+				// requeued at once and does not refresh the scope's recency.
 				l.release(false)
 				continue
 			} else {
@@ -186,7 +188,8 @@ func (s *Store) maintain() {
 				}
 			}
 			s.mu.Unlock()
-			// Release must not immediately requeue failed/no-op geometric packs.
+			// Release must not immediately requeue failed/no-op geometric packs
+			// or refresh the scope's LRU timestamp.
 			l.release(false)
 		}
 	}
@@ -221,7 +224,12 @@ func (l *Lease) rewrite(ctx context.Context, collect bool, now time.Time) (bool,
 	if err != nil {
 		return false, err
 	}
-	budget := min(objectBytes+(1<<20), l.store.maxBytes-l.entry.size)
+	// The ceiling and the scope's size are read under the store lock: a
+	// reload moves one, a forgotten pack index the other. reserve admits
+	// the budget again.
+	l.store.mu.Lock()
+	budget := min(objectBytes+(1<<20), l.store.maxBytes.Load()-l.entry.size)
+	l.store.mu.Unlock()
 	if budget <= 0 {
 		return false, nil
 	}
@@ -322,34 +330,18 @@ func (l *Lease) rewrite(ctx context.Context, collect bool, now time.Time) (bool,
 		})
 		return size, err
 	}
-	ctx, cancel := context.WithCancelCause(ctx)
-	defer cancel(nil)
-	done, stopped := make(chan struct{}), make(chan struct{})
-	go func() {
-		defer close(stopped)
-		ticker := time.NewTicker(200 * time.Millisecond)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-done:
-				return
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				size, err := newBytes()
-				if err != nil {
-					cancel(err)
-					return
-				}
-				if size > budget {
-					cancel(ErrCapacity)
-					return
+	var expired []string
+	err = watchGrowth(ctx, func() int64 { return budget }, newBytes, func(ctx context.Context) error {
+		if !collect {
+			args := []string{"repack", "--geometric=2", "-d"}
+			for _, file := range oldFiles {
+				if strings.HasSuffix(file.Name(), ".mtimes") {
+					args = append(args, "--keep-pack="+strings.TrimSuffix(file.Name(), ".mtimes")+".pack")
 				}
 			}
+			return l.store.Git.Run(ctx, stage, nil, io.Discard, nil, args...)
 		}
-	}()
-	var expired []string
-	if collect {
+		var err error
 		expired, err = l.expireRetained(ctx, stage, now)
 		if err == nil {
 			err = l.store.Git.Run(ctx, stage, nil, io.Discard, nil, "repack", "-a", "-d", "--cruft", "--cruft-expiration="+now.Add(-l.store.repack.GCRetention).UTC().Format(time.RFC3339))
@@ -357,20 +349,8 @@ func (l *Lease) rewrite(ctx context.Context, collect bool, now time.Time) (bool,
 		if err == nil {
 			err = l.store.Git.Run(ctx, stage, nil, io.Discard, nil, "prune", "--expire="+now.Add(-l.store.repack.GCRetention).UTC().Format(time.RFC3339))
 		}
-	} else {
-		args := []string{"repack", "--geometric=2", "-d"}
-		for _, file := range oldFiles {
-			if strings.HasSuffix(file.Name(), ".mtimes") {
-				args = append(args, "--keep-pack="+strings.TrimSuffix(file.Name(), ".mtimes")+".pack")
-			}
-		}
-		err = l.store.Git.Run(ctx, stage, nil, io.Discard, nil, args...)
-	}
-	close(done)
-	<-stopped
-	if cause := context.Cause(ctx); cause != nil {
-		return false, cause
-	}
+		return err
+	})
 	if err != nil {
 		return false, err
 	}
@@ -433,7 +413,7 @@ func (l *Lease) rewrite(ctx context.Context, collect bool, now time.Time) (bool,
 			if old := shared[filepath.Join("objects", "pack", file.Name())]; old != nil && os.SameFile(old, info) {
 				continue
 			}
-			if err := os.Rename(source, target); err != nil {
+			if err := replaceFile(source, target); err != nil {
 				return false, err
 			}
 			changed = true

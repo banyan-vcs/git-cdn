@@ -321,7 +321,7 @@ type Stats struct {
 func (s *Store) Stats() Stats {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return Stats{Bytes: s.usedBytes, MaxBytes: s.maxBytes, ReservedBytes: s.reservedBytes, Entries: len(s.entries), Evictions: s.evictions, EvictedBytes: s.evictedBytes, Repacks: s.repacks, RepackFailed: s.repackFailed, RepackSkipped: s.repackSkipped, GCs: s.gcs, GCFailed: s.gcFailed, GCSkipped: s.gcSkipped, Reconciles: s.reconciles, RootsRetired: s.rootsRetired}
+	return Stats{Bytes: s.usedBytes, MaxBytes: s.maxBytes.Load(), ReservedBytes: s.reservedBytes, Entries: len(s.entries), Evictions: s.evictions, EvictedBytes: s.evictedBytes, Repacks: s.repacks, RepackFailed: s.repackFailed, RepackSkipped: s.repackSkipped, GCs: s.gcs, GCFailed: s.gcFailed, GCSkipped: s.gcSkipped, Reconciles: s.reconciles, RootsRetired: s.rootsRetired}
 }
 
 // Scope is one cached repository's share of the admin view: the scope key
@@ -362,21 +362,40 @@ func (s *Store) Scopes() []Scope {
 	return scopes
 }
 
-// SetMaxBytes changes the admission ceiling. Shrinking it evicts
+// SetMaxBytes changes the admission ceiling. The ceiling is atomic because
+// bounded stages sample it on a timer, outside the store lock, so a change
+// reaches a stage that is already running. Shrinking it evicts
 // immediately, under the store lock, so a reload observes the new budget
-// without waiting for the next hydration to make room.
+// without waiting for the next hydration to make room. Scopes in use
+// cannot be evicted: when they alone exceed the new ceiling the change is
+// refused before anything is evicted, instead of dropping idle scopes
+// for a limit that then does not take.
 func (s *Store) SetMaxBytes(maxBytes int64) error {
 	if maxBytes <= 0 {
 		return fmt.Errorf("cache byte limit must be positive")
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	previous := s.maxBytes
-	s.maxBytes = maxBytes
+	inUse := s.reservedBytes
+	for _, e := range s.entries {
+		if e.users > 0 {
+			inUse += e.size
+		}
+	}
+	if inUse > maxBytes {
+		s.mu.Unlock()
+		return ErrCapacity
+	}
+	previous := s.maxBytes.Load()
+	s.maxBytes.Store(maxBytes)
 	if err := s.makeRoomLocked(0); err != nil {
-		s.maxBytes = previous
+		s.maxBytes.Store(previous)
+		s.mu.Unlock()
 		return err
 	}
+	s.mu.Unlock()
+	// The evicted directories wait for the background cleaner, which
+	// nothing else schedules on a node that is idle.
+	s.scheduleTrashClean()
 	return nil
 }
 
@@ -606,10 +625,10 @@ var evictScope = os.Rename
 
 // Caller holds mu. Only unpinned entries may be removed, including pending waiters.
 func (s *Store) makeRoomLocked(additional int64) error {
-	if additional < 0 || additional > s.maxBytes {
+	if additional < 0 || additional > s.maxBytes.Load() {
 		return ErrCapacity
 	}
-	if s.usedBytes+s.reservedBytes <= s.maxBytes-additional {
+	if s.usedBytes+s.reservedBytes <= s.maxBytes.Load()-additional {
 		return nil
 	}
 	var candidates []*entry
@@ -646,7 +665,7 @@ func (s *Store) makeRoomLocked(additional int64) error {
 		s.evictions++
 		s.evictedBytes += uint64(e.size)
 		delete(s.entries, e.key)
-		if s.usedBytes+s.reservedBytes <= s.maxBytes-additional {
+		if s.usedBytes+s.reservedBytes <= s.maxBytes.Load()-additional {
 			return nil
 		}
 	}
@@ -710,7 +729,7 @@ func (l *Lease) reserve(additional int64) (*reservation, error) {
 	s := l.store
 	s.mu.Lock()
 	additional = max(additional, 0)
-	if l.entry.size > s.maxBytes-additional {
+	if l.entry.size > s.maxBytes.Load()-additional {
 		s.mu.Unlock()
 		return nil, ErrCapacity
 	}
