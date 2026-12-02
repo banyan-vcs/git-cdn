@@ -82,6 +82,18 @@ Completed local responses spool before commitment, preserving fallback after gen
 
 Shallow and filtered fetches are served locally like any other supported fetch. Unknown extensions, unadvertised wants, SHA-256, v0/v1 and push stay on the origin; haves that name commits outside the cached, authorized history are dropped from the request instead of sending the whole fetch upstream. Passthrough streams bidirectionally with stderr, EOF and exit status. Session framing is handled separately from the stateless HTTP frontend.
 
+## Windows clients
+
+Git for Windows runs `git` as a native program but ships its `ssh` on the MSYS runtime, and the two exchange data through 8 KiB pipes. Runtimes from msys2-runtime 3.5.4 up to the 3.6.3 in Git for Windows 2.50.0 have a defect on that path: when the native side is blocked in a read for one byte less than the pipe's capacity, a non-blocking write to the pipe never takes place while `select` keeps reporting it writable, and `ssh` spins. Git reaches that state a few megabytes into a large clone, so the clone stops receiving data and the CDN, out of window, waits with it. The hang reproduces against a minimal SSH server with Git CDN out of the path, so no server-side setting avoids it, and neither side logs an error.
+
+Clients on such a runtime have three ways out:
+
+- Upgrade to Git for Windows 2.50.1 or later. The halving rule is gone from its runtime's source; that is read from the source, not confirmed with a clone.
+- Use the OpenSSH that comes with Windows: `git config --global core.sshCommand C:/Windows/System32/OpenSSH/ssh.exe`.
+- Clone over the HTTP frontend.
+
+`uname -r` in Git Bash prints the runtime version, `3.6.3-086201ea.x86_64` for Git for Windows 2.50.0.
+
 ## Git LFS
 
 `git-lfs-authenticate <repository> download|upload` and `git-lfs-transfer <repository> download|upload` are forwarded to the configured SSH origin using the caller's password/token. The operation is required; other operations, extra arguments and unsafe paths are rejected. Both commands use the same repository alias normalization, single/multi-origin routing and optional path prefix as Git commands. The final origin repository path is validated again after routing.
