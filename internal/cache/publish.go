@@ -6,26 +6,66 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 )
+
+// replaceFile moves source over target. On Windows, Git publishes pack
+// files and auxiliary metadata read-only and os.Rename refuses to overwrite
+// a read-only target, so a failed rename clears the read-only bit and
+// retries. Callers hold the scope's exclusive gate so no reader observes
+// the change. The target is not unlinked first: where a deletion waits
+// for the last handle to close, a retry that then failed would have taken
+// the old file with it.
+func replaceFile(source, target string) error {
+	err := os.Rename(source, target)
+	if err == nil || runtime.GOOS != "windows" {
+		return err
+	}
+	_ = os.Chmod(target, 0600)
+	return os.Rename(source, target)
+}
 
 func (l *Lease) fetchBounded(ctx context.Context, stage string, env map[string]string, args ...string) error {
 	return l.runBounded(ctx, stage, func(ctx context.Context) error { return l.store.Git.Run(ctx, stage, nil, io.Discard, env, args...) })
 }
 
 func (l *Lease) runBounded(ctx context.Context, stage string, run func(context.Context) error) error {
+	// The ceiling is sampled at every check, not captured: a reload moves
+	// it, and that must reach a stage that is already running.
+	ceiling := func() int64 { return l.store.maxBytes.Load() }
 	size, err := directorySize(stage)
 	if err != nil {
 		return err
 	}
-	if size > l.store.maxBytes {
+	if size > ceiling() {
 		return ErrCapacity
 	}
+	err = watchGrowth(ctx, ceiling, func() (int64, error) { return directorySize(stage) }, run)
+	if err != nil {
+		return err
+	}
+	size, err = directorySize(stage)
+	if err != nil {
+		return err
+	}
+	if size > ceiling() {
+		return ErrCapacity
+	}
+	return nil
+}
+
+// watchGrowth runs work under a context it cancels, with the reason as the
+// cause, when measure fails or reports more bytes than limit. Both are read
+// at every sample, so a limit a reload moves reaches a stage already
+// running. A Git child exits with its context, so nothing keeps growing
+// after that; the samples run four times a second because a fetch can
+// write fast.
+func watchGrowth(ctx context.Context, limit func() int64, measure func() (int64, error), work func(context.Context) error) error {
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
-	done := make(chan struct{})
-	stopped := make(chan struct{})
+	done, stopped := make(chan struct{}), make(chan struct{})
 	go func() {
 		defer close(stopped)
 		ticker := time.NewTicker(200 * time.Millisecond)
@@ -37,35 +77,25 @@ func (l *Lease) runBounded(ctx context.Context, stage string, run func(context.C
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				size, err := directorySize(stage)
+				size, err := measure()
 				if err != nil {
 					cancel(err)
 					return
 				}
-				if size > l.store.maxBytes {
+				if size > limit() {
 					cancel(ErrCapacity)
 					return
 				}
 			}
 		}
 	}()
-	err = run(ctx)
+	err := work(ctx)
 	close(done)
 	<-stopped
 	if cause := context.Cause(ctx); cause != nil {
 		return cause
 	}
-	if err != nil {
-		return err
-	}
-	size, err = directorySize(stage)
-	if err != nil {
-		return err
-	}
-	if size > l.store.maxBytes {
-		return ErrCapacity
-	}
-	return nil
+	return err
 }
 
 func (l *Lease) publish(ctx context.Context, stage string, roots []string, exists bool) error {
@@ -128,7 +158,7 @@ func (l *Lease) publish(ctx context.Context, stage string, roots []string, exist
 	}
 	defer r.release()
 	for _, file := range installs {
-		if err := os.Rename(file.source, file.target); err != nil {
+		if err := replaceFile(file.source, file.target); err != nil {
 			return err
 		}
 	}

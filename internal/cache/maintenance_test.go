@@ -78,9 +78,7 @@ func TestRepackBudgetFailureLeavesOriginalPacksReadable(t *testing.T) {
 	defer l.Release()
 	before, err := os.ReadDir(filepath.Join(l.Dir, "objects", "pack"))
 	require.NoError(t, err)
-	s.mu.Lock()
-	s.maxBytes = l.entry.size + 1
-	s.mu.Unlock()
+	s.maxBytes.Store(l.entry.size + 1)
 	changed, err := l.Repack(context.Background())
 	require.ErrorIs(t, err, ErrCapacity)
 	require.False(t, changed)

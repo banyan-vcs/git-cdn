@@ -164,17 +164,13 @@ func TestHydrationBacksOffAfterFailure(t *testing.T) {
 	require.NoError(t, err)
 	defer l.Release()
 	origin := (&url.URL{Scheme: "file", Path: work}).String()
-	s.mu.Lock()
-	s.maxBytes = 1
-	s.mu.Unlock()
+	s.maxBytes.Store(1)
 	previous := hydrationFailureBackoff
 	hydrationFailureBackoff = time.Hour
 	t.Cleanup(func() { hydrationFailureBackoff = previous })
 	_, err = l.Ensure(context.Background(), origin, nil, []string{roots[0]})
 	require.ErrorIs(t, err, ErrCapacity)
-	s.mu.Lock()
-	s.maxBytes = 64 << 20
-	s.mu.Unlock()
+	s.maxBytes.Store(64 << 20)
 	_, err = l.Ensure(context.Background(), origin, nil, []string{roots[0]})
 	require.ErrorIs(t, err, ErrHydrationBackoff, "a failed hydration was retried at once")
 

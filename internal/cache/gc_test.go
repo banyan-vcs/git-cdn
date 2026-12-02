@@ -135,9 +135,7 @@ func TestGCBudgetFailurePreservesObjectsAndGracePins(t *testing.T) {
 	now := time.Now()
 	old := orphanBlob(t, l, "expired garbage", now.Add(-30*24*time.Hour))
 	require.NoError(t, l.SyncRefs(context.Background(), protocol.Snapshot{Refs: []protocol.Ref{{Name: "refs/heads/main", OID: roots[len(roots)-1]}}}))
-	s.mu.Lock()
-	s.maxBytes = l.entry.size + 1
-	s.mu.Unlock()
+	s.maxBytes.Store(l.entry.size + 1)
 	changed, err := l.rewrite(context.Background(), true, now.Add(30*24*time.Hour))
 	require.ErrorIs(t, err, ErrCapacity)
 	require.False(t, changed)

@@ -24,7 +24,7 @@ type Store struct {
 	lock          *os.File
 	mu            sync.Mutex
 	entries       map[string]*entry
-	maxBytes      int64
+	maxBytes      atomic.Int64
 	usedBytes     int64
 	reservedBytes int64
 	packCache     atomic.Int64
@@ -74,7 +74,8 @@ func Open(root string, git *nativegit.Runner, maxBytes int64, options ...RepackO
 	if err != nil {
 		return nil, err
 	}
-	s := &Store{Root: root, Tmp: filepath.Join(root, "tmp"), Git: git, lock: lock, entries: make(map[string]*entry), maxBytes: maxBytes, hydrationBackoffs: NewBackoffs(hydrationBackoffSources)}
+	s := &Store{Root: root, Tmp: filepath.Join(root, "tmp"), Git: git, lock: lock, entries: make(map[string]*entry), hydrationBackoffs: NewBackoffs(hydrationBackoffSources)}
+	s.maxBytes.Store(maxBytes)
 	s.repack = RepackOptions{PackThreshold: 32, Timeout: 2 * time.Minute}
 	if len(options) > 0 {
 		s.repack = options[0]
@@ -128,7 +129,7 @@ func Open(root string, git *nativegit.Runner, maxBytes int64, options ...RepackO
 		return nil, err
 	}
 	s.scheduleTrashClean()
-	git.Logger().Info("cache store opened", "cache_bytes", s.usedBytes, "max_cache_bytes", s.maxBytes, "repository_count", len(s.entries),
+	git.Logger().Info("cache store opened", "cache_bytes", s.usedBytes, "max_cache_bytes", s.maxBytes.Load(), "repository_count", len(s.entries),
 		"eviction_count", s.evictions, "evicted_bytes", s.evictedBytes)
 	if git != nil {
 		s.maintenance, s.cancel = context.WithCancel(context.Background())
@@ -416,6 +417,8 @@ func (s *Store) acquireIdle(key string, e *entry, cancel context.CancelFunc) *Le
 	}
 }
 
+// Release gives up the lease. A lease that served a request releases like a
+// foreground holder; see release.
 func (l *Lease) Release() {
 	l.release(true)
 }
@@ -484,7 +487,12 @@ func (s *Store) flushAccess(dir string, at time.Time, due bool) {
 	}
 }
 
-func (l *Lease) release(schedule bool) {
+// release gives up the lease. A foreground holder — a request, or a
+// reconciliation a request armed — makes its scope a candidate for
+// maintenance and has its recency refreshed: the scope was just in use. A
+// maintenance holder does neither, so a failed or idle geometric repack is
+// not requeued at once and does not mask how long the scope has been idle.
+func (l *Lease) release(foreground bool) {
 	s := l.store
 	e := l.entry
 	now := time.Now()
@@ -500,13 +508,18 @@ func (l *Lease) release(schedule bool) {
 		}
 	}
 	s.mu.Lock()
-	e.accessed = now
+	if foreground {
+		e.accessed = now
+	}
 	if haveSize {
 		s.applyMeasureLocked(e, measured)
 	}
 	// Claim after the size update: a writer's first release publishes the
 	// scope size, and that release must also stamp recency.
-	flush := e.claimAccessFlushLocked(now)
+	flush := false
+	if foreground {
+		flush = e.claimAccessFlushLocked(now)
+	}
 	e.dropGate(l.shared)
 	e.signalGate()
 	e.users--
@@ -516,7 +529,7 @@ func (l *Lease) release(schedule bool) {
 		delete(s.entries, e.key)
 		_ = os.Remove(filepath.Dir(l.Dir))
 	}
-	if schedule && e.users == 0 && s.entries[e.key] == e {
+	if foreground && e.users == 0 && s.entries[e.key] == e {
 		s.queueRepackLocked(e)
 	}
 	s.mu.Unlock()

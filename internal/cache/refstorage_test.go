@@ -65,9 +65,7 @@ func TestReftableRefBudgetFailurePreservesRefsAndHead(t *testing.T) {
 	before := maintenanceGit(t, s.Git, l.Dir, "for-each-ref", "--format=%(refname) %(objectname)")
 	head, err := s.Git.Head(context.Background(), l.Dir)
 	require.NoError(t, err)
-	s.mu.Lock()
-	s.maxBytes = l.entry.size + 64
-	s.mu.Unlock()
+	s.maxBytes.Store(l.entry.size + 64)
 	root := roots[len(roots)-1]
 	err = l.SyncRefs(context.Background(), protocol.Snapshot{Refs: []protocol.Ref{{Name: "HEAD", OID: root, Symref: "refs/heads/main"}, {Name: "refs/heads/main", OID: root}}})
 	require.ErrorIs(t, err, ErrCapacity)
