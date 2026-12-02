@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -98,14 +99,59 @@ func (l *Lease) rootsCover(ctx context.Context, wants []string) bool {
 // Ensure receives objects in a separate repository before publishing complete roots.
 type HydrateSource func(context.Context, string, []string) error
 
+// Outbound shapes the Git child processes that hydrate objects the way the
+// service shapes its own origin connections. Without it an origin that is
+// only reachable through the proxy, or whose certificate comes from a
+// private authority, answers every probe and fails every hydration.
+type Outbound struct {
+	// Proxy routes fetches through an http, https or socks5 proxy. A
+	// loopback origin is left off it, as it is off the service's transport.
+	Proxy string
+	// CAFile is a PEM bundle that replaces the system roots.
+	CAFile string
+}
+
+// loopbackNoProxy names the origins that stay off a configured proxy. The
+// service's transport skips the host "localhost" and loopback addresses;
+// the list says the same to Git's curl, with the range entry for the curl
+// versions that read it.
+const loopbackNoProxy = "localhost,127.0.0.1,127.0.0.0/8,::1"
+
+// SetOutbound applies the egress configuration to hydration. It belongs
+// before the store serves requests: the setting needs a restart to change.
+func (s *Store) SetOutbound(outbound Outbound) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.outbound = outbound
+}
+
+func (s *Store) hydrationOutbound() Outbound {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.outbound
+}
+
 func (l *Lease) Ensure(ctx context.Context, origin string, headers [][2]string, roots []string) (bool, error) {
 	return l.EnsureWith(ctx, roots, func(ctx context.Context, stage string, roots []string) error {
+		outbound := l.store.hydrationOutbound()
 		pairs := [][2]string{
 			{"credential.helper", ""}, {"credential.interactive", "false"},
-			{"http.proxy", ""}, {"http.followRedirects", "false"},
+			{"http.proxy", outbound.Proxy}, {"http.followRedirects", "false"},
 			{"http.sslVerify", "true"}, {"http.extraHeader", ""},
 			{"fetch.fsckObjects", "true"}, {"core.hooksPath", os.DevNull},
 			{"fetch.unpackLimit", "0"}, {"transfer.unpackLimit", "0"},
+		}
+		if outbound.CAFile != "" {
+			pairs = append(pairs, [2]string{"http.sslCAInfo", outbound.CAFile})
+			if runtime.GOOS == "windows" {
+				// Git for Windows verifies with Schannel unless its system
+				// configuration says otherwise, and the Git children do not
+				// read that. Schannel refuses a private authority whose
+				// revocation it cannot check. The bundle is OpenSSL's trust
+				// store: naming that backend verifies by the bundle alone,
+				// as the service's own connections do.
+				pairs = append(pairs, [2]string{"http.sslBackend", "openssl"})
+			}
 		}
 		for _, h := range headers {
 			pairs = append(pairs, [2]string{"http." + strings.TrimSuffix(origin, "/") + "/.extraHeader", h[0] + ": " + h[1]})
@@ -120,8 +166,17 @@ func (l *Lease) Ensure(ctx context.Context, origin string, headers [][2]string, 
 			refspecs.WriteString(root)
 			refspecs.WriteString("\n")
 		}
+		env := nativegit.ConfigEnvironment(pairs)
+		if outbound.Proxy != "" {
+			// Every Git child runs with NO_PROXY=* so that a proxy variable
+			// from the environment never applies, and curl honours that
+			// list over the configured proxy too. With a proxy configured
+			// the list names the loopback origins the service's transport
+			// leaves off it.
+			env["NO_PROXY"] = loopbackNoProxy
+		}
 		args := []string{"-c", "protocol.version=2", "fetch", "--no-tags", "--no-recurse-submodules", "--no-auto-maintenance", "--no-write-fetch-head", "--stdin", origin}
-		return l.store.Git.Run(ctx, stage, strings.NewReader(refspecs.String()), io.Discard, nativegit.ConfigEnvironment(pairs), args...)
+		return l.store.Git.Run(ctx, stage, strings.NewReader(refspecs.String()), io.Discard, env, args...)
 	})
 }
 

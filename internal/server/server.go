@@ -120,6 +120,9 @@ func New(c config.Config, logger *slog.Logger) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
+	// The Git children that hydrate objects reach the origin the way the
+	// service's own connections do.
+	store.SetOutbound(cache.Outbound{Proxy: c.UpstreamProxy, CAFile: c.UpstreamCAFile})
 	store.SetPackCacheBytes(c.MaxPackCacheBytes)
 	transport, err := outboundTransport(c)
 	if err != nil {
