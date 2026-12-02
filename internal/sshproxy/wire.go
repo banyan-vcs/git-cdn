@@ -1,6 +1,7 @@
 package sshproxy
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"strconv"
@@ -33,6 +34,12 @@ func readPacket(r io.Reader) (packet, error) {
 	return packet{raw: append(header, data...), data: data, control: -1}, nil
 }
 
+// errMessageTooLarge reports a message past its byte or packet bound. The
+// data returned with it is everything read up to and including the packet
+// that crossed the bound, so a caller that passes the stream on can hand
+// the client the whole message.
+var errMessageTooLarge = errors.New("git message exceeds byte limit")
+
 func readMessage(r io.Reader, max int64) ([]byte, error) {
 	return readBoundedMessage(r, max, int(max/4))
 }
@@ -45,12 +52,12 @@ func readBoundedMessage(r io.Reader, max int64, maxPackets int) ([]byte, error) 
 			return nil, err
 		}
 		if int64(len(data)+len(p.raw)) > max {
-			return nil, fmt.Errorf("Git message exceeds byte limit")
+			return append(data, p.raw...), errMessageTooLarge
 		}
 		data = append(data, p.raw...)
 		if p.control == 0 || p.control == 2 {
 			return data, nil
 		}
 	}
-	return nil, fmt.Errorf("too many Git packets")
+	return data, errMessageTooLarge
 }
