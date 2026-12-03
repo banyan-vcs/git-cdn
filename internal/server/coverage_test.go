@@ -303,10 +303,12 @@ func TestStalledRequestBodyReleasesItsSlot(t *testing.T) {
 func TestOutboundTransportFollowsConfiguration(t *testing.T) {
 	t.Setenv("HTTPS_PROXY", "http://environment-proxy.example:3128")
 	t.Setenv("https_proxy", "http://environment-proxy.example:3128")
-	direct, err := outboundTransport(config.Config{})
+	direct, err := outboundTransport(config.Config{}, 16, responseHeaderFloor)
 	require.NoError(t, err)
 	require.Nil(t, direct.Proxy, "a proxy variable from the environment was honored")
 	require.Nil(t, direct.TLSClientConfig.RootCAs, "a default transport replaced the system roots")
+	require.Equal(t, responseHeaderFloor, direct.ResponseHeaderTimeout)
+	require.Equal(t, 16, direct.MaxConnsPerHost)
 
 	_, key, err := ed25519.GenerateKey(rand.Reader)
 	require.NoError(t, err)
@@ -317,10 +319,10 @@ func TestOutboundTransportFollowsConfiguration(t *testing.T) {
 	require.NoError(t, os.WriteFile(bundle, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0600))
 	empty := filepath.Join(t.TempDir(), "empty.pem")
 	require.NoError(t, os.WriteFile(empty, []byte("not a certificate"), 0600))
-	_, err = outboundTransport(config.Config{UpstreamCAFile: empty})
+	_, err = outboundTransport(config.Config{UpstreamCAFile: empty}, 16, responseHeaderFloor)
 	require.Error(t, err, "a file without certificates was accepted")
 
-	configured, err := outboundTransport(config.Config{UpstreamProxy: "socks5://proxy.example:1080", UpstreamCAFile: bundle})
+	configured, err := outboundTransport(config.Config{UpstreamProxy: "socks5://proxy.example:1080", UpstreamCAFile: bundle}, 16, responseHeaderFloor)
 	require.NoError(t, err)
 	require.NotNil(t, configured.Proxy)
 	require.NotNil(t, configured.TLSClientConfig)
@@ -340,8 +342,9 @@ func TestOutboundTransportFollowsConfiguration(t *testing.T) {
 		c.UpstreamProxy = "socks5://proxy.example:1080"
 		c.UpstreamCAFile = bundle
 	})
-	probes, passthrough := s.client.Transport.(*http.Transport), s.transport
-	require.Same(t, s.probeTransport, probes, "probes do not use their own pool")
+	pools := s.pools.Load()
+	probes, passthrough := pools.client.Transport.(*http.Transport), pools.transport
+	require.Same(t, pools.probes, probes, "probes do not use their own pool")
 	require.NotSame(t, passthrough, probes, "probes share the passthrough pool")
 	require.NotNil(t, probes.Proxy)
 	require.NotNil(t, passthrough.Proxy)

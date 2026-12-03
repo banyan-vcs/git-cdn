@@ -42,20 +42,39 @@ func (s *Server) sshSessionCount() int {
 }
 
 // ConfigChange names one setting a reload observed, with its values
-// before and after.
+// before and after. Note marks a restart-required setting that is already
+// live in part and says what the restart still completes.
 type ConfigChange struct {
 	Field string `json:"field"`
 	Old   string `json:"old"`
 	New   string `json:"new"`
+	Note  string `json:"note,omitempty"`
 }
 
 // ApplyConfig moves the reloadable subset of next onto the running node
 // and reports what changed plus what still needs a restart. next must
 // already be validated. Comparisons run against the live components, not
-// the startup file, so repeated reloads diff correctly.
+// the startup file, so repeated reloads diff correctly. Reloads are
+// serialized: two at once would interleave their writes into the
+// components and diff against a mixed state.
 func (s *Server) ApplyConfig(next config.Config) (applied, restart []ConfigChange, err error) {
+	s.reload.Lock()
+	defer s.reload.Unlock()
 	change := func(field string, old, new any) ConfigChange {
 		return ConfigChange{Field: field, Old: formatValue(old), New: formatValue(new)}
+	}
+	// The origin pools go first: building a pair is the only step that can
+	// fail, and nothing else has been touched if it does. The pool follows
+	// the admission concurrency and the response-header timeout, so both
+	// of those reach the origin connections, not only the request contexts.
+	tune := newTuning(next)
+	headerTimeout := max(responseHeaderFloor, tune.AuthTimeout)
+	if pool := s.pools.Load(); pool.concurrency != next.MaxConcurrentRequests || pool.headerTimeout != headerTimeout {
+		replacement, err := outboundTransport(s.config, next.MaxConcurrentRequests, headerTimeout)
+		if err != nil {
+			return nil, nil, err
+		}
+		s.swapPools(newOriginPools(replacement, next.MaxConcurrentRequests, headerTimeout))
 	}
 	if stats := s.store.Stats(); next.MaxCacheBytes != stats.MaxBytes {
 		if err := s.store.SetMaxBytes(next.MaxCacheBytes); err != nil {
@@ -72,9 +91,10 @@ func (s *Server) ApplyConfig(next config.Config) (applied, restart []ConfigChang
 		applied = append(applied, change("max_temp_response_bytes", current, next.MaxTempResponseBytes))
 	}
 	if concurrency, rate := s.requests.Load().settings(); next.MaxConcurrentRequests != concurrency || next.MaxRequestsPerSecond != rate {
-		// A whole fresh limiter: the token bucket restarts full and
-		// in-flight requests finish on the one they acquired.
-		s.requests.Store(newRequestLimiter(next.MaxConcurrentRequests, next.MaxRequestsPerSecond))
+		// A whole fresh limiter: the token bucket restarts full and in-flight
+		// requests finish on the one they acquired, counted as in flight
+		// until they do.
+		s.requests.Swap(newRequestLimiter(next.MaxConcurrentRequests, next.MaxRequestsPerSecond))
 		if next.MaxConcurrentRequests != concurrency {
 			applied = append(applied, change("max_concurrent_requests", concurrency, next.MaxConcurrentRequests))
 		}
@@ -82,7 +102,6 @@ func (s *Server) ApplyConfig(next config.Config) (applied, restart []ConfigChang
 			applied = append(applied, change("max_requests_per_second", rate, next.MaxRequestsPerSecond))
 		}
 	}
-	tune := newTuning(next)
 	if current := s.tune.Load(); *current != *tune {
 		if tune.MaxRequestBytes != current.MaxRequestBytes {
 			applied = append(applied, change("max_request_bytes", current.MaxRequestBytes, tune.MaxRequestBytes))
@@ -118,7 +137,8 @@ func (s *Server) ApplyConfig(next config.Config) (applied, restart []ConfigChang
 // the file. The list is a pending-restart indicator: it keeps reporting a
 // difference until the node restarts into it, because the listener
 // wiring, upstream routing, SSH frontend and maintenance tuning all carry
-// state a live swap would corrupt.
+// state a live swap would corrupt. A setting that is live in part carries
+// a note saying what the restart completes.
 func (s *Server) restartChanges(next config.Config) []ConfigChange {
 	old := s.config
 	var changes []ConfigChange
@@ -133,8 +153,13 @@ func (s *Server) restartChanges(next config.Config) []ConfigChange {
 	changed("git_binary", old.GitBinary, next.GitBinary)
 	changed("upstream", old.Upstream, next.Upstream)
 	changed("upstreams", old.Upstreams, next.Upstreams)
-	changed("auth_headers", old.AuthHeaders, normalizeHeaders(next.AuthHeaders))
-	changed("max_concurrent_requests", old.MaxConcurrentRequests, next.MaxConcurrentRequests)
+	// Both sides normalized: an empty list loads as an empty slice, which
+	// never compared equal to the nil normalizeHeaders makes of it.
+	changed("auth_headers", normalizeHeaders(old.AuthHeaders), normalizeHeaders(next.AuthHeaders))
+	if old.MaxConcurrentRequests != next.MaxConcurrentRequests {
+		changes = append(changes, ConfigChange{Field: "max_concurrent_requests", Old: formatValue(old.MaxConcurrentRequests), New: formatValue(next.MaxConcurrentRequests),
+			Note: "admission and the origin connection pool are live; the response fan-out block pool is sized for the startup limit"})
+	}
 	changed("max_response_bytes", old.MaxResponseBytes, next.MaxResponseBytes)
 	changed("repack_pack_threshold", old.RepackPackThreshold, next.RepackPackThreshold)
 	changed("repack_timeout", old.RepackTimeout, next.RepackTimeout)
@@ -220,18 +245,15 @@ func adminGuard(next http.Handler) http.Handler {
 }
 
 func isLoopbackHost(hostport string) bool {
-	if hostport == "" {
-		return false
-	}
 	host := hostport
-	if h, _, err := net.SplitHostPort(hostport); err == nil {
+	if h, _, err := net.SplitHostPort(host); err == nil {
 		host = h
 	}
-	if host == "localhost" {
-		return true
+	// A bracketed literal without a port, as in Host: [::1].
+	if len(host) > 2 && host[0] == '[' && host[len(host)-1] == ']' {
+		host = host[1 : len(host)-1]
 	}
-	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
+	return config.IsLoopbackHost(host)
 }
 
 type adminCache struct {
@@ -282,7 +304,7 @@ func (s *Server) adminStatus(w http.ResponseWriter, r *http.Request) {
 		Mode:              string(s.config.Mode),
 		Listen:            s.config.Listen,
 		UptimeSeconds:     time.Since(s.started).Seconds(),
-		ActiveRequests:    s.requests.Load().active(),
+		ActiveRequests:    s.ActiveRequests(),
 		ActiveSSHSessions: s.sshSessionCount(),
 		Cache:             adminCache{Entries: stats.Entries, Bytes: stats.Bytes, MaxBytes: stats.MaxBytes, ReservedBytes: stats.ReservedBytes},
 		DiskFreeBytes:     diskFree,
@@ -299,7 +321,7 @@ func (s *Server) adminScopes(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) adminDrain(w http.ResponseWriter, r *http.Request) {
 	s.SetDraining(true)
-	s.logger.Info("node draining", "active_requests", s.requests.Load().active(), "active_ssh_sessions", s.sshSessionCount())
+	s.logger.Info("node draining", "active_requests", s.ActiveRequests(), "active_ssh_sessions", s.sshSessionCount())
 	s.writeAck(w)
 }
 
@@ -310,7 +332,7 @@ func (s *Server) adminUndrain(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) writeAck(w http.ResponseWriter) {
-	writeJSON(w, http.StatusOK, adminAck{Status: s.drainingLabel(), ActiveRequests: s.requests.Load().active(), ActiveSSHSessions: s.sshSessionCount()})
+	writeJSON(w, http.StatusOK, adminAck{Status: s.drainingLabel(), ActiveRequests: s.ActiveRequests(), ActiveSSHSessions: s.sshSessionCount()})
 }
 
 func (s *Server) drainingLabel() string {
@@ -322,7 +344,7 @@ func (s *Server) drainingLabel() string {
 
 func (s *Server) adminReload(w http.ResponseWriter, r *http.Request) {
 	if s.configPath == "" {
-		http.Error(w, "configuration path unknown: the server did not start from a file", http.StatusInternalServerError)
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "configuration path unknown: the server did not start from a file"})
 		return
 	}
 	next, err := config.Load(s.configPath)

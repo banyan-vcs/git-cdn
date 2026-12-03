@@ -33,7 +33,8 @@ func githubTestServer(t *testing.T, metadata http.HandlerFunc) (*Server, *httpte
 	tlsConfig := origin.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
 	// Only this local GitHub stub uses a certificate issued for another hostname.
 	tlsConfig.InsecureSkipVerify = true
-	for _, transport := range []*http.Transport{s.transport, s.probeTransport} {
+	pools := s.pools.Load()
+	for _, transport := range []*http.Transport{pools.transport, pools.probes} {
 		dial := transport.DialContext
 		transport.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
 			if address == "github.com:443" {
