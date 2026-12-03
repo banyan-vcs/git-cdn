@@ -68,6 +68,10 @@ site prefix in multi-site mode.
 
 | Setting | Default | Purpose |
 | --- | --- | --- |
+| `listen` | `127.0.0.1:8080` | HTTP listener; off loopback it needs TLS, `trusted_proxy_cidrs` or `allow_insecure_http`, see [Transport and TLS](#transport-and-tls) |
+| `admin_listen` | `127.0.0.1:8081` | Loopback operations endpoint; an empty value disables it, see [Operations endpoint](#operations-endpoint) |
+| `ssh` | none | The SSH frontend: its listener, host key and upstreams; see [ssh.md](ssh.md) |
+| `git_binary` | `git` | Git executable the service runs; a bare name is searched on `PATH` |
 | `cache_dir` | `~/.git-cdn/caches` | Persistent objects, staging, response files, and the process lock |
 | `max_cache_bytes` | 20 GiB | Total logical file bytes across persistent repository cache scopes; idle scopes are evicted by LRU |
 | `repack_pack_threshold` | 32 | Queue idle repositories at or above this pack count; minimum 2 |
@@ -77,9 +81,11 @@ site prefix in multi-site mode.
 | `gc_retention` | 336h | Minimum 14-day window for recent unreachable objects and removed-root histories |
 | `mode` | Inferred from upstream/upstreams | Direct paths for single; site-prefixed paths for multi |
 | `upstream` | Required for single | One fixed host with a `url` field |
-| `upstreams` | Required for multi | Site ID to upstream mapping |
+| `upstreams` | Required for multi | Site ID to upstream mapping; with two or more, each needs its own `credential_host` |
 | `upstream_proxy` | none | Proxy for origin connections: `http`, `https`, `socks5` or `socks5h` URL; see [Outbound proxy and private CA](#outbound-proxy-and-private-ca) |
 | `upstream_ca_file` | system roots | PEM bundle that replaces the system roots for HTTPS upstream verification |
+| `auth_headers` | `[Authorization]` | Request headers forwarded upstream as the client's credentials; see [Client credentials](#client-credentials) |
+| `allow_shared_credential_host` | `false` | Lets upstreams share one CDN hostname instead of a distinct `credential_host` each |
 | `max_request_bytes` | 8 MiB | Compressed and decompressed v2 upload-pack POST limit |
 | `max_refs_bytes` | 16 MiB | Internal ls-refs response limit; a larger advertisement sends the fetch upstream |
 | `max_response_bytes` | 1 GiB | Local response spool limit; a larger response passes through and is not attempted again until its backoff passes |
@@ -92,9 +98,12 @@ site prefix in multi-site mode.
 | `request_timeout` | 10m | Total Git request deadline over HTTP, including input, origin access and transfer. Over SSH it is the time without traffic or local work |
 | `fetch_timeout` | 2m | Deadline for each hydration operation; a hydration that fails or runs out of time backs the repository off before the next attempt |
 | `git_timeout` | 5m | Total local deadline, including queueing, validation, hydration, and packing |
-| `upstream_timeout` | 30s | Deadline for the live ref probe |
+| `upstream_timeout` | 30s | Deadline for the live ref probe. Above 30s it also lengthens the wait for an origin's response headers; below, that wait stays 30s |
 | `auth_probe_cache_ttl` | 0s (disabled) | Lifetime for reusing a successful authorization probe; see [Authorization probes](#authorization-probes) |
 | `memory_limit_bytes` | 0 (disabled) | Go soft memory limit for the service process; the collector works harder near the limit instead of growing toward an out-of-memory kill. Bounds this process only — child Git processes and the on-disk budgets are unaffected |
+| `tls_cert`, `tls_key` | none | Certificate and private key for serving HTTPS directly; configured together |
+| `trusted_proxy_cidrs` | none | CIDRs of the TLS proxy in front, whose `X-Forwarded-Proto: https` is trusted |
+| `allow_insecure_http` | `false` | Permit plaintext listeners and upstreams on a controlled internal network |
 
 ```yaml
 max_cache_bytes: 21474836480 # 20 GiB
@@ -212,8 +221,11 @@ subcommands. It defaults to `127.0.0.1:8081`, an explicit empty string
 disables it, and any other value must be a loopback host:port: the
 endpoint carries no authentication yet, so the configuration refuses to
 expose it off-loopback. Remote operations go through an SSH tunnel or a
-login on the node itself. See [cli.md](cli.md) for the commands and the
-reloadable setting subset.
+login on the node itself. A request still has to come with a loopback
+`Host`, without an `Origin` header, and — for anything but GET and HEAD
+— with an `X-GitCDN-Admin` header, which keeps a web page from reaching
+it; [cli.md](cli.md) lists the paths, the rules and the reloadable
+setting subset.
 
 ## Outbound proxy and private CA
 
@@ -259,11 +271,33 @@ remain in request memory and child-process environments.
 
 ## Health and metrics
 
-`GET /healthz` returns health status. `GET /metrics` exports local,
-hydration, passthrough and authorization-denial counters, plus cache bytes,
-limit, pending reservation bytes, entry count, evictions and evicted bytes.
-Metrics also report active requests, admission rejections and temporary
-response bytes. Logs omit authentication headers and upstream Git stderr.
+`GET /healthz` returns health status. `GET /metrics` exports the node's
+counters and gauges: every sample is an integer but the one ratio, and none
+names a repository.
+
+| Metric | Meaning |
+| --- | --- |
+| `gitcdn_local_requests_total` | Fetches served from the cache, over HTTP and SSH alike |
+| `gitcdn_hydrations_total` | Fetches that brought objects over from the origin into the cache |
+| `gitcdn_passthrough_requests_total` | Requests forwarded to the origin whole |
+| `gitcdn_auth_denied_total` | Requests whose authorization probe the origin answered 401, 403 or 404 |
+| `gitcdn_rejected_requests_total` | Requests refused at admission after waiting for a slot or a rate token |
+| `gitcdn_active_requests` | Requests in flight right now, those still waiting for admission included |
+| `gitcdn_ssh_refused_connections_total` | SSH connections turned away: past `ssh.max_connections`, or from an address the authentication throttle blocks |
+| `gitcdn_cache_bytes`, `gitcdn_cache_max_bytes`, `gitcdn_cache_reserved_bytes` | Bytes held by cached repositories, the `max_cache_bytes` ceiling in force, and bytes reserved by hydration and packing in progress |
+| `gitcdn_cache_entries` | Cached repositories: the scopes that hold bytes |
+| `gitcdn_cache_evictions_total`, `gitcdn_cache_evicted_bytes_total` | Repositories evicted to make room, and the bytes they held |
+| `gitcdn_repacks_total`, `gitcdn_repack_failures_total`, `gitcdn_repack_skipped_total` | Background geometric repacks: completed, failed, and completed without changing anything |
+| `gitcdn_gcs_total`, `gitcdn_gc_failures_total`, `gitcdn_gc_skipped_total` | Garbage collections, counted the same way |
+| `gitcdn_reconciles_total`, `gitcdn_roots_retired_total` | Background reference reconciliations, and the pinned roots they moved into the retention grace |
+| `gitcdn_temp_response_bytes`, `gitcdn_temp_response_max_bytes` | Bytes in unfinished local responses, and the `max_temp_response_bytes` budget they draw on |
+| `gitcdn_pack_cache_bytes` | Bytes held by reusable response packs, part of the cache bytes |
+| `gitcdn_pack_cache_hits_total`, `gitcdn_pack_cache_stores_total` | Responses served from a stored pack, and packs stored for reuse |
+| `gitcdn_response_fanout_subscribers_total`, `gitcdn_response_fanout_detached_total` | Responses served from one shared read of a stored pack, and readers that fell behind it and read the file themselves |
+| `gitcdn_generation_flight_waits_total` | Requests that waited for an identical pack another request was generating |
+| `gitcdn_auth_probe_cache_hits_total`, `gitcdn_auth_probes_merged_total` | Authorization probes answered from the lifetime cache, and probes that joined one already in flight |
+
+Logs omit authentication headers and upstream Git stderr.
 
 The repositories are described in aggregate, so that no sample names one.
 `gitcdn_repositories` counts the scopes that hold cache bytes, and these are
