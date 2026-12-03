@@ -2,6 +2,9 @@ module gitlab.com/banyan-vcs/git-cdn
 
 go 1.26.0
 
+// The oldest toolchain that builds without GO-2026-6859 in net/http.
+toolchain go1.26.11
+
 require (
 	github.com/spf13/cobra v1.10.2
 	github.com/stretchr/testify v1.11.1
