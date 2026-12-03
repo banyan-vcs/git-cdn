@@ -1,0 +1,4 @@
+# Text keeps LF on every platform. The entrypoint script, the key
+# generator and the Dockerfiles run in Linux containers or shells, where
+# a CRLF checkout breaks them at the shebang.
+* text=auto eol=lf
