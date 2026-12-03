@@ -96,7 +96,14 @@ func (c *probeCache) setTTL(ttl time.Duration) {
 	}
 	if ttl > 0 {
 		c.startJanitorLocked()
+		return
 	}
+	// With the lifetime off, lookups skip the entries and no janitor runs
+	// to expire them. Drop them here, or the last snapshots — up to the
+	// whole entry and ref budget — stay in memory for the life of the
+	// process.
+	clear(c.entries)
+	c.refs = 0
 }
 
 // parseProbeTTL maps the configured lifetime to a non-negative duration;
@@ -192,7 +199,9 @@ func (s *Server) probe(r *http.Request, rt route) (snapshot protocol.Snapshot, r
 	snapshot, response, err = s.discover(r.Clone(probeCtx), rt)
 	flight.snapshot, flight.err = snapshot, err
 	if response != nil {
-		body, readErr := io.ReadAll(io.LimitReader(response.Body, s.tune.Load().MaxRefsBytes+1))
+		// discover already bounded the body in memory; reading it again
+		// here only materializes it for the waiters.
+		body, readErr := io.ReadAll(response.Body)
 		if readErr == nil {
 			flight.response = &replayedResponse{status: response.StatusCode, header: response.Header.Clone(), body: body}
 			response.Body = io.NopCloser(bytes.NewReader(body))

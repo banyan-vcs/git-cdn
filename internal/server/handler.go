@@ -113,7 +113,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// so a burst that exceeds the limits for a moment would fail the clone.
 	// The limiter is captured for the release: a reload may swap it while
 	// this request runs, and releasing into a different one would corrupt
-	// its accounting.
+	// its accounting. The in-flight count is taken before admission, so a
+	// request waiting for a slot is reported like one holding it.
+	s.inflight.Add(1)
+	defer s.inflight.Add(-1)
 	limits := s.requests.Load()
 	if !limits.acquire(r.Context()) {
 		s.rejected.Add(1)

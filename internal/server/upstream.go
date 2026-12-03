@@ -61,7 +61,7 @@ func (s *Server) discover(r *http.Request, rt route) (snapshot protocol.Snapshot
 	request.Header.Set("Content-Type", "application/x-git-upload-pack-request")
 	request.Header.Set("Accept-Encoding", "identity")
 	request.Header.Set("User-Agent", "git-cdn/0.1")
-	response, err := s.client.Do(request)
+	response, err := s.pools.Load().client.Do(request)
 	if err != nil {
 		return protocol.Snapshot{}, nil, err
 	}
@@ -114,8 +114,11 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request, rt route, reason 
 		logging.Logger(r.Context(), s.logger).InfoContext(r.Context(), "upstream passthrough completed", "reason", reason,
 			"status", status, "upstream_response_bytes", received, "duration_ms", time.Since(started).Milliseconds())
 	}()
+	// One pair for the whole transfer: a reload may replace the pools
+	// while this stream runs.
+	pool := s.pools.Load()
 	p := &httputil.ReverseProxy{
-		Transport: s.transport,
+		Transport: pool.transport,
 		// ReverseProxy's own messages go to the standard library logger,
 		// outside the structured stream, and format the raw error. They
 		// are silenced here: a body copy error is reported by the caller

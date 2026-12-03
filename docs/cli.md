@@ -35,6 +35,36 @@ loopback:
 docker compose exec -T git-cdn git-cdn status
 ```
 
+### Calling the endpoint directly
+
+The endpoint is JSON over HTTP, so a script does not need the binary:
+
+| Method and path | Purpose |
+| --- | --- |
+| `GET /status` | Health, cache and traffic summary |
+| `GET /scopes` | Cached repository scopes, keyed by hash |
+| `POST /drain`, `POST /undrain` | Stop / resume admitting requests |
+| `POST /reload` | Re-read the configuration file; reports `applied` and `restart_required` |
+
+A request has to satisfy three rules, or it gets 403 with the reason in a
+JSON `error` field:
+
+- `Host` is loopback: `127.0.0.1:8081`, `[::1]:8081` or `localhost:8081`.
+- There is no `Origin` header.
+- Every method other than GET and HEAD carries `X-GitCDN-Admin`, with
+  any value.
+
+The rules keep a web page open in the operator's browser from reaching
+the endpoint, by DNS rebinding or a cross-site form post. They do not
+make the endpoint private: without authentication, every local process
+on the node can drain or reload it, and a multi-user host is the wrong
+place for one. The subcommands send the header themselves.
+
+```sh
+curl -s http://127.0.0.1:8081/status
+curl -s -X POST -H 'X-GitCDN-Admin: 1' http://127.0.0.1:8081/drain
+```
+
 ## Draining
 
 `drain` marks the node draining: new git requests are refused on both
@@ -45,7 +75,9 @@ the default Traefik health-check interval that is tens of seconds, not
 instant — so keep draining for at least one probe interval before
 relying on the reroute. In-flight transfers keep running. `--wait` polls
 until requests and SSH sessions reach zero — a long clone may outlive
-`--wait-timeout`; check `status` afterwards.
+`--wait-timeout`; check `status` afterwards. It holds with `--json` too:
+the command prints the drain acknowledgement and then waits, so a script
+can go by its exit code.
 
 ```sh
 git-cdn drain --wait --wait-timeout 5m
@@ -70,11 +102,13 @@ reloadable subset live:
 
 - `max_cache_bytes`, `max_pack_cache_bytes`, `max_temp_response_bytes`
 - `max_concurrent_requests`, `max_requests_per_second` (the token bucket
-  restarts full)
+  restarts full; requests already running finish on the limits they
+  started with, and stay counted until they do)
 - `max_request_bytes`, `max_refs_bytes`
 - `git_timeout`, `fetch_timeout`, `upstream_timeout`,
   `write_idle_timeout`, `request_timeout`
-- `auth_probe_cache_ttl` (applies to probes stored after the reload)
+- `auth_probe_cache_ttl` (applies to probes stored after the reload;
+  turning it off drops the stored probes)
 
 Everything else — listeners, upstreams, the SSH frontend, transport and
 TLS settings, maintenance tuning — is fixed at construction. When the
@@ -82,6 +116,13 @@ file differs from the running node on one of those, the response reports
 it by name as restart-required, and keeps reporting it on every reload
 until the node restarts into the new file. A file that fails validation
 is refused whole: nothing is applied.
+
+One setting is live in part. After `max_concurrent_requests` changes,
+admission and the origin connection pool follow at once; the block pool
+that fans a stored response out to identical requests keeps the size it
+was given at startup. The field appears in both lists, and its
+`restart_required` entry carries a `note` saying what the restart
+completes.
 
 ```sh
 git-cdn reload
