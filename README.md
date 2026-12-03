@@ -73,7 +73,8 @@ git config --global url."https://git-cdn.example/".insteadOf "https://gitlab.com
 ```
 
 Operate the running node with the same binary: `git-cdn status`,
-`scopes`, `drain --wait` and `reload` drive the loopback admin endpoint
+`scopes`, `drain --wait`, `undrain` and `reload` drive the loopback admin
+endpoint, and `git-cdn version` prints the build version
 ([docs/cli.md](docs/cli.md)).
 
 Credentials are provided for the **CDN domain** and forwarded to the
@@ -83,17 +84,19 @@ The rewrite also affects push, which the CDN forwards to the upstream.
 ## Modes
 
 Single site maps repository paths directly to one host; multi-site selects
-the host by the first path segment:
+the host by the first path segment. Two upstreams need a
+`credential_host` each, so that credentials for one are never sent to the
+other:
 
 ```yaml
 mode: multi
 upstreams:
-  gitlab: { url: https://gitlab.com }
-  github: { url: https://github.com }
+  gitlab: { url: https://gitlab.com, credential_host: git-cdn-gitlab.example }
+  github: { url: https://github.com, credential_host: git-cdn-github.example }
 ```
 
 ```text
-https://git-cdn.example/group/repo.git                 → https://gitlab.com/group/repo.git
+https://git-cdn-gitlab.example/gitlab/group/repo.git   → https://gitlab.com/group/repo.git
 https://git-cdn-github.example/github/owner/repo.git   → https://github.com/owner/repo.git
 ```
 
@@ -110,7 +113,7 @@ Mode inference, credential hosts and URL normalization:
 | [docs/ssh.md](docs/ssh.md) | SSH password proxy and Git LFS passthrough |
 | [docs/http-security.md](docs/http-security.md) | Admission limits, response spools, multi-upstream credential binding |
 | [docs/docker.md](docs/docker.md) | Compose quickstart, optional SSH, state management |
-| [docs/cli.md](docs/cli.md) | The `git-cdn` subcommands: serve, status, scopes, drain, reload |
+| [docs/cli.md](docs/cli.md) | The `git-cdn` subcommands: serve, status, scopes, drain, undrain, reload, version |
 | [docs/protocol-probes.md](docs/protocol-probes.md) | Local Git checks behind the design |
 | [docs/testing.md](docs/testing.md) | CI matrix, live validation, measurement rules |
 
@@ -124,7 +127,7 @@ go test -race ./...
 go vet ./...
 ```
 
-248 test functions across 53 files plus a fuzz target; CI runs
+274 test functions across 55 files plus a fuzz target; CI runs
 `go test -race` on Linux and macOS against an authenticated
 `git http-backend` with standard Git clients ([docs/testing.md](docs/testing.md)).
 
