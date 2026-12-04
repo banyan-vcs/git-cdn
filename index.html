@@ -141,7 +141,7 @@
         <p>Git itself negotiates, receives objects and generates packs;
         Go routes requests, publishes the cache and enforces resource
         limits — the split and its tradeoffs are written down in the
-        <a href="https://github.com/banyan-vcs/git-cdn/blob/main/docs/design.md">design document</a>.</p></div>
+        <a href="https://github.com/banyan-vcs/git-cdn/blob/next/docs/design.md">design document</a>.</p></div>
     </div>
   </div>
 </section>
@@ -205,10 +205,10 @@
         an upstream response — HIT counts objects, not reused packs</div>
     </div>
     <p style="margin-top:26px;max-width:46em;color:var(--ink-soft)">
-      The behavior is pinned by 270 test functions across 55 files plus a
+      The behavior is pinned by 274 test functions across 55 files plus a
       fuzz target, race-enabled in CI, driving an authenticated
       <code>git http-backend</code> with standard Git clients —
-      <a href="https://github.com/banyan-vcs/git-cdn/blob/main/docs/testing.md">docs/testing.md</a>.</p>
+      <a href="https://github.com/banyan-vcs/git-cdn/blob/next/docs/testing.md">docs/testing.md</a>.</p>
   </div>
 </section>
 
@@ -490,7 +490,7 @@ go build -o bin/git-cdn ./cmd/git-cdn
       <figcaption>The full layer-by-layer map — authorization boundary,
       object storage and hydration, capacity and concurrency, response
       delivery — lives in
-      <a href="https://github.com/banyan-vcs/git-cdn/blob/main/docs/design.md">docs/design.md</a>.</figcaption>
+      <a href="https://github.com/banyan-vcs/git-cdn/blob/next/docs/design.md">docs/design.md</a>.</figcaption>
     </figure>
   </div>
 </section>
@@ -499,12 +499,12 @@ go build -o bin/git-cdn ./cmd/git-cdn
   <div class="wrap">
     <div>
       <a class="brand" href="./"><img src="assets/avatar.svg" alt="">git-cdn</a>
-      <p style="margin:8px 0 0;font-size:13px">MIT licensed · <a href="https://github.com/banyan-vcs/git-cdn/blob/main/LICENSE">license</a></p>
+      <p style="margin:8px 0 0;font-size:13px">MIT licensed · <a href="https://github.com/banyan-vcs/git-cdn/blob/next/LICENSE">license</a></p>
     </div>
     <nav>
       <a href="https://github.com/banyan-vcs/git-cdn">GitHub</a>
       <a href="docs.html">Documentation</a>
-      <a href="https://github.com/banyan-vcs/git-cdn/blob/main/docs/design.md">Design</a>
+      <a href="https://github.com/banyan-vcs/git-cdn/blob/next/docs/design.md">Design</a>
       <a href="zh-cn/" lang="zh-CN" data-lang="zh">中文</a>
     </nav>
   </div>

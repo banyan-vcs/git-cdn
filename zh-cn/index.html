@@ -137,7 +137,7 @@
       <div class="card"><h3>里面是原生 Git，外面是 Go</h3>
         <p>Git 自己做协商、对象接收和 pack 生成；Go 负责路由、缓存发布
         和资源限制——这个分工及其权衡写在
-        <a href="https://github.com/banyan-vcs/git-cdn/blob/main/docs/design.md">设计文档</a>里。</p></div>
+        <a href="https://github.com/banyan-vcs/git-cdn/blob/next/docs/design.md">设计文档</a>里。</p></div>
     </div>
   </div>
 </section>
@@ -194,10 +194,10 @@
         原站响应——HIT 针对对象，不是复用的 pack</div>
     </div>
     <p style="margin-top:26px;max-width:46em;color:var(--ink-soft)">
-      这些行为由 55 个文件中的 270 个测试函数和 1 个 fuzz 入口钉死，CI
+      这些行为由 55 个文件中的 274 个测试函数和 1 个 fuzz 入口钉死，CI
       带 race 检测运行，
       用标准 Git 客户端驱动带认证的 <code>git http-backend</code>——
-      <a href="https://github.com/banyan-vcs/git-cdn/blob/main/docs/testing.md">docs/testing.md</a>。</p>
+      <a href="https://github.com/banyan-vcs/git-cdn/blob/next/docs/testing.md">docs/testing.md</a>。</p>
   </div>
 </section>
 
@@ -452,7 +452,7 @@ go build -o bin/git-cdn ./cmd/git-cdn
       </svg>
       <figcaption>完整的分层说明——鉴权边界、对象存储与补齐、容量与并发、
       响应交付——见
-      <a href="https://github.com/banyan-vcs/git-cdn/blob/main/docs/design.md">docs/design.md</a>。</figcaption>
+      <a href="https://github.com/banyan-vcs/git-cdn/blob/next/docs/design.md">docs/design.md</a>。</figcaption>
     </figure>
   </div>
 </section>
@@ -461,12 +461,12 @@ go build -o bin/git-cdn ./cmd/git-cdn
   <div class="wrap">
     <div>
       <a class="brand" href="./"><img src="../assets/avatar.svg" alt="">git-cdn</a>
-      <p style="margin:8px 0 0;font-size:13px">MIT 许可 · <a href="https://github.com/banyan-vcs/git-cdn/blob/main/LICENSE">license</a></p>
+      <p style="margin:8px 0 0;font-size:13px">MIT 许可 · <a href="https://github.com/banyan-vcs/git-cdn/blob/next/LICENSE">license</a></p>
     </div>
     <nav>
       <a href="https://github.com/banyan-vcs/git-cdn">GitHub</a>
       <a href="docs.html">文档</a>
-      <a href="https://github.com/banyan-vcs/git-cdn/blob/main/docs/design.md">设计</a>
+      <a href="https://github.com/banyan-vcs/git-cdn/blob/next/docs/design.md">设计</a>
       <a href="../" lang="en" data-lang="en">EN</a>
     </nav>
   </div>

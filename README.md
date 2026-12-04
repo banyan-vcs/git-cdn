@@ -61,9 +61,11 @@ robots.txt, sitemap.xml, .nojekyll
   number; when it changes in the repo, change it here in both languages.
   There are no performance numbers on the site on purpose: single-run
   timings are explicitly not baselines in `docs/testing.md`.
-- **Docs index** links to `blob/main/docs/…` and lists the nine documents
-  under `docs/`. Add a row in both `docs.html` and `zh-cn/docs.html` when a
-  document lands, and move the count in the heading and description.
+- **Docs index** links to `blob/next/docs/…` and lists the ten documents
+  under `docs/`. The pages describe what the `next` branch carries, so the
+  links follow it rather than a `main` that lags behind. Add a row in both
+  `docs.html` and `zh-cn/docs.html` when a document lands, and move the
+  count in the heading and description.
 - **Architecture diagrams**: `assets/architecture.svg` and its `.zh.svg`
   sibling are this site's copies of the pair in the repository's
   `docs/assets/` — the same topology in this site's colors. When the
