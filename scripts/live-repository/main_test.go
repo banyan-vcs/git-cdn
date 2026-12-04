@@ -68,7 +68,11 @@ func TestLiveSuiteOffline(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		binary += ".exe"
 	}
-	build := testutil.Command(ctx, filepath.Join(runtime.GOROOT(), "bin", "go"), "build", "-o", binary, "./cmd/git-cdn")
+	// The go command puts its own bin directory on PATH for the test binary,
+	// so this is the toolchain running the suite, wherever it is installed.
+	goPath, err := exec.LookPath("go")
+	require.NoError(t, err, "find the go binary")
+	build := testutil.Command(ctx, goPath, "build", "-o", binary, "./cmd/git-cdn")
 	build.Dir = "../.."
 	{
 		out, err := build.CombinedOutput()
