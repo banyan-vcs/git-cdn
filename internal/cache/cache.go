@@ -112,14 +112,6 @@ func Open(root string, git *nativegit.Runner, maxBytes int64, options ...RepackO
 		s.Close()
 		return nil, err
 	}
-	if err := s.migrateLegacy(); err != nil {
-		s.Close()
-		return nil, fmt.Errorf("migrate repository caches: %w", err)
-	}
-	if err := os.Remove(filepath.Join(root, ".scope-key")); err != nil && !os.IsNotExist(err) {
-		s.Close()
-		return nil, err
-	}
 	if err := s.loadEntries(); err != nil {
 		s.Close()
 		return nil, err
