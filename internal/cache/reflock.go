@@ -15,12 +15,11 @@ import (
 // the table list does not name, in a files repository the HEAD, packed-refs
 // and per-reference locks.
 //
-// The caller owns the repository: it holds the scope's exclusive gate, the
-// store's directory lock while migrating, or a staging copy that only this
-// maintenance uses. That is what makes everything it finds stale — Git runs
-// in a scope only under a lease, the processes the previous holder started
-// had exited before it released, and the directory lock keeps other
-// processes out of the cache.
+// The caller owns the repository: it holds the scope's exclusive gate or a
+// staging copy that only this maintenance uses. That is what makes
+// everything it finds stale — Git runs in a scope only under a lease, the
+// processes the previous holder started had exited before it released, and
+// the directory lock keeps other processes out of the cache.
 //
 // refs names the references the caller is about to write. A files repository
 // keeps one lock per reference, so those are visited instead of every

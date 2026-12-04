@@ -128,48 +128,6 @@ func TestBackgroundRepackWaitsForQueuedRepositoryLease(t *testing.T) {
 	require.True(t, lease.complete(context.Background(), roots, false))
 }
 
-func TestLegacyCredentialCachesMergeWithoutRefetch(t *testing.T) {
-	g, err := nativegit.New("git", 4)
-	require.NoError(t, err)
-	root, work := t.TempDir(), filepath.Join(t.TempDir(), "work")
-	maintenanceGit(t, g, "", "init", "-q", "--initial-branch=main", "--object-format=sha1", work)
-	identity := new(Store).Key("origin/repository.git:sha1")
-	var roots []string
-	for i, credential := range []string{strings.Repeat("a", 64), strings.Repeat("b", 64)} {
-		require.NoError(t, os.WriteFile(filepath.Join(work, "data"), []byte(fmt.Sprintf("revision %d", i)), 0600))
-		maintenanceGit(t, g, work, "add", "data")
-		maintenanceGit(t, g, work, "commit", "-q", "-m", fmt.Sprintf("revision %d", i))
-		oid := maintenanceGit(t, g, work, "rev-parse", "HEAD")
-		roots = append(roots, oid)
-		legacy := filepath.Join(root, "repos", identity, credential, "repo.git")
-		maintenanceGit(t, g, "", "init", "-q", "--bare", "--object-format=sha1", legacy)
-		maintenanceGit(t, g, legacy, "-c", "fetch.unpackLimit=0", "fetch", "--no-auto-maintenance", (&url.URL{Scheme: "file", Path: work}).String(), oid+":refs/cache/roots/"+oid)
-		require.NoError(t, os.WriteFile(filepath.Join(filepath.Dir(legacy), ".access"), nil, 0600))
-	}
-	require.NoError(t, os.WriteFile(filepath.Join(root, ".scope-key"), make([]byte, 32), 0600))
-	s, err := Open(root, g, 64<<20)
-	require.NoError(t, err)
-	defer s.Close()
-	l, err := s.Acquire(context.Background(), identity)
-	require.NoError(t, err)
-	defer l.Release()
-	require.Equal(t, "reftable", maintenanceGit(t, g, l.Dir, "config", "--get", "extensions.refStorage"))
-	require.Equal(t, filepath.Join(root, "repos", identity, "repo.git"), l.Dir)
-	for _, oid := range roots {
-		hit, err := l.Ensure(context.Background(), "file:///unavailable", nil, []string{oid})
-		require.NoError(t, err)
-		require.True(t, hit)
-	}
-	children, err := os.ReadDir(filepath.Dir(l.Dir))
-	require.NoError(t, err)
-	for _, child := range children {
-		require.False(t, digest(child.Name()))
-	}
-	_, err = os.Stat(filepath.Join(root, ".scope-key"))
-	require.ErrorIs(t, err, os.ErrNotExist)
-	require.Equal(t, 1, s.Stats().Entries)
-}
-
 func TestOlderQueuedSnapshotDoesNotRegressSynchronizedRefs(t *testing.T) {
 	s, l, roots := populatedLease(t, 32)
 	defer l.Release()

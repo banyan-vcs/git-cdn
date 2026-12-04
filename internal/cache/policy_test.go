@@ -127,10 +127,6 @@ func TestRestartRemovesOrphanedTemporaryFiles(t *testing.T) {
 	files, err := os.ReadDir(s.Tmp)
 	require.NoError(t, err, "orphaned temporary files retained: %v %v", files, err)
 	require.Len(t, files, 0, "orphaned temporary files retained: %v %v", files, err)
-	{
-		_, err := os.Stat(filepath.Join(root, ".scope-key"))
-		require.ErrorIs(t, err, os.ErrNotExist)
-	}
 }
 
 func testLease(t *testing.T, s *Store, name string) *Lease {
