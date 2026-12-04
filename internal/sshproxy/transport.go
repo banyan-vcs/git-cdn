@@ -95,10 +95,17 @@ func (o *origin) open(ctx context.Context, password []byte, command gitCommand, 
 		return nil, &originError{message: "origin SSH handshake failed", reason: "ssh_handshake", cause: err}
 	}
 	client := ssh.NewClient(cc, chans, requests)
+	// Until the command runs, a failure below closes what the earlier steps
+	// opened. After it, originSession.close does.
+	running := false
+	defer func() {
+		if !running {
+			close(stop)
+			client.Close()
+		}
+	}()
 	session, err := client.NewSession()
 	if err != nil {
-		close(stop)
-		client.Close()
 		return nil, &originError{message: "origin SSH session failed", reason: "ssh_session", cause: err}
 	}
 	if version != "" {
@@ -106,20 +113,14 @@ func (o *origin) open(ctx context.Context, password []byte, command gitCommand, 
 	}
 	in, err := session.StdinPipe()
 	if err != nil {
-		close(stop)
-		client.Close()
 		return nil, err
 	}
 	out, err := session.StdoutPipe()
 	if err != nil {
-		close(stop)
-		client.Close()
 		return nil, err
 	}
 	stderr, err := session.StderrPipe()
 	if err != nil {
-		close(stop)
-		client.Close()
 		return nil, err
 	}
 	exec := command.name + " '" + o.repo + "'"
@@ -127,11 +128,10 @@ func (o *origin) open(ctx context.Context, password []byte, command gitCommand, 
 		exec += " " + command.operation
 	}
 	if err := session.Start(exec); err != nil {
-		close(stop)
-		client.Close()
 		return nil, &originError{message: "origin Git command rejected", reason: "ssh_exec", cause: err}
 	}
 	conn.SetDeadline(time.Time{})
+	running = true
 	return &originSession{client: client, session: session, in: in, out: out, err: stderr, stop: stop}, nil
 }
 
@@ -189,6 +189,23 @@ func (s *originSession) close() {
 	s.client.Close()
 }
 
+// openUploadPack starts git-upload-pack on the origin and reads its
+// capability advertisement. Only protocol v2 is spoken: an origin that
+// answers in another protocol fails here.
+func (o *origin) openUploadPack(ctx context.Context, password []byte) (*originSession, error) {
+	s, err := o.open(ctx, password, gitCommand{name: "git-upload-pack"}, "version=2")
+	if err != nil {
+		return nil, err
+	}
+	go io.Copy(io.Discard, s.err)
+	advertisement, err := readMessage(s.out, 1<<20)
+	if err != nil || !bytes.Contains(advertisement, []byte("version 2\n")) {
+		s.close()
+		return nil, fmt.Errorf("origin does not support Git protocol v2 over SSH")
+	}
+	return s, nil
+}
+
 func (o *origin) refs(ctx context.Context, password []byte, maxRefs int64) (refs protocol.Snapshot, err error) {
 	started := time.Now()
 	defer func() {
@@ -199,16 +216,11 @@ func (o *origin) refs(ctx context.Context, password []byte, maxRefs int64) (refs
 			logging.Logger(ctx, o.git.Logger()).LogAttrs(ctx, slog.LevelInfo, "upstream SSH refs refreshed", attrs...)
 		}
 	}()
-	s, err := o.open(ctx, password, gitCommand{name: "git-upload-pack"}, "version=2")
+	s, err := o.openUploadPack(ctx, password)
 	if err != nil {
 		return protocol.Snapshot{}, err
 	}
 	defer s.close()
-	go io.Copy(io.Discard, s.err)
-	advertisement, err := readMessage(s.out, 1<<20)
-	if err != nil || !bytes.Contains(advertisement, []byte("version 2\n")) {
-		return protocol.Snapshot{}, fmt.Errorf("origin does not support SSH Git v2")
-	}
 	observed := time.Now()
 	if _, err := s.in.Write(protocol.LSRefsRequest()); err != nil {
 		return protocol.Snapshot{}, err
@@ -222,40 +234,40 @@ func (o *origin) refs(ctx context.Context, password []byte, maxRefs int64) (refs
 	return refs, err
 }
 
+// negotiationHaves bounds the cached commits a hydration names as haves.
+// The origin leaves their objects out of the pack it sends.
+const negotiationHaves = 128
+
 func (o *origin) hydrate(ctx context.Context, password []byte, stage string, roots []string) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	s, err := o.open(ctx, password, gitCommand{name: "git-upload-pack"}, "version=2")
+	s, err := o.openUploadPack(ctx, password)
 	if err != nil {
 		return err
 	}
 	defer s.close()
-	go io.Copy(io.Discard, s.err)
-	advertisement, err := readMessage(s.out, 1<<20)
-	if err != nil || !bytes.Contains(advertisement, []byte("version 2\n")) {
-		return fmt.Errorf("origin SSH hydration requires Git v2")
-	}
 	request := append(protocol.Encode("command=fetch\n"), []byte("0001")...)
 	request = append(request, protocol.Encode("thin-pack\n")...)
 	request = append(request, protocol.Encode("ofs-delta\n")...)
 	for _, root := range roots {
 		request = append(request, protocol.Encode("want "+root+"\n")...)
 	}
-	refs, err := o.git.Output(ctx, stage, "", "for-each-ref", "--format=%(objectname)", "refs/cache/roots/")
+	// One listing names the cached roots and their types; a tag or a blob
+	// among them is no commit to have.
+	cached, err := o.git.Output(ctx, stage, "", "for-each-ref", "--format=%(objectname) %(objecttype)", "refs/cache/roots/")
 	if err != nil {
 		return err
 	}
-	count := 0
-	for _, oid := range strings.Fields(string(refs)) {
-		if count >= 128 {
-			break
-		}
-		kind, err := o.git.Output(ctx, stage, "", "cat-file", "-t", oid)
-		if err != nil || string(kind) != "commit\n" {
+	haves := 0
+	for _, line := range strings.Split(strings.TrimSpace(string(cached)), "\n") {
+		oid, kind, _ := strings.Cut(line, " ")
+		if kind != "commit" {
 			continue
 		}
 		request = append(request, protocol.Encode("have "+oid+"\n")...)
-		count++
+		if haves++; haves >= negotiationHaves {
+			break
+		}
 	}
 	request = append(request, protocol.Encode("done\n")...)
 	request = append(request, []byte("0000")...)

@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -26,6 +27,11 @@ import (
 
 const passwordOnlyBanner = "Git CDN supports SSH password/token authentication only; public-key authentication is not supported.\n" +
 	"Use a password/token accepted by the origin, or connect directly to the origin to use SSH keys.\n"
+
+// sessionsPerConnection bounds the session channels one connection may run
+// at once. The HTTP side sizes its response broadcast pool from the same
+// figure, for the two frontends of one deployment.
+const sessionsPerConnection = 4
 
 type Server struct {
 	cfg              config.Config
@@ -60,9 +66,6 @@ func New(c config.Config, backend *server.Server, options ...Option) (*Server, e
 	if c.SSH == nil {
 		return nil, fmt.Errorf("ssh configuration required")
 	}
-	if err := c.SSH.Validate(); err != nil {
-		return nil, err
-	}
 	data, err := os.ReadFile(c.SSH.HostKey)
 	if err != nil {
 		return nil, fmt.Errorf("cannot read SSH host key")
@@ -81,10 +84,6 @@ func New(c config.Config, backend *server.Server, options ...Option) (*Server, e
 		option(s)
 	}
 	return s, nil
-}
-
-func (s *Server) Stats() (uint64, uint64, uint64) {
-	return s.local.Load(), s.forwarded.Load(), s.hydrations.Load()
 }
 
 // SessionCount reports live SSH connections for the backend's status
@@ -364,13 +363,7 @@ func (s *Server) handle(conn net.Conn) {
 		MaxAuthTries:   3,
 		BannerCallback: func(ssh.ConnMetadata) string { return passwordOnlyBanner },
 		PasswordCallback: func(meta ssh.ConnMetadata, value []byte) (*ssh.Permissions, error) {
-			allowed := false
-			for _, name := range s.cfg.SSH.AllowedUsers {
-				if meta.User() == name {
-					allowed = true
-				}
-			}
-			if !allowed || len(value) == 0 || len(value) > 8192 {
+			if !slices.Contains(s.cfg.SSH.AllowedUsers, meta.User()) || len(value) == 0 || len(value) > 8192 {
 				return nil, fmt.Errorf("unsupported SSH credentials")
 			}
 			password = append(password[:0], value...)
@@ -426,7 +419,7 @@ func (s *Server) handle(conn net.Conn) {
 		}
 	}()
 	var sessions sync.WaitGroup
-	active := make(chan struct{}, 4)
+	active := make(chan struct{}, sessionsPerConnection)
 	for channel := range channels {
 		if channel.ChannelType() != "session" {
 			channel.Reject(ssh.UnknownChannelType, "only Git sessions are supported")
