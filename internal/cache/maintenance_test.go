@@ -28,6 +28,11 @@ func maintenanceGit(t *testing.T, g *nativegit.Runner, dir string, args ...strin
 	return strings.TrimSpace(string(output))
 }
 
+func packCount(dir string) int {
+	files, _ := filepath.Glob(filepath.Join(dir, "objects", "pack", "*.pack"))
+	return len(files)
+}
+
 func populatedLease(t *testing.T, threshold int, formats ...string) (*Store, *Lease, []string) {
 	t.Helper()
 	g, err := nativegit.New("git", 4)

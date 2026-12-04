@@ -107,6 +107,17 @@ func (l *Lease) SyncRefs(ctx context.Context, snapshot protocol.Snapshot) (err e
 	if err != nil {
 		return err
 	}
+	var stored []struct{ name, oid string }
+	for _, line := range strings.Split(strings.TrimSpace(string(current)), "\n") {
+		if line == "" {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) != 2 {
+			return fmt.Errorf("invalid cached ref")
+		}
+		stored = append(stored, struct{ name, oid string }{fields[0], fields[1]})
+	}
 	// Roots leaving the advertised set retire into the grace period; the
 	// count feeds the retirement metric.
 	retained, err := readRetention(l.Dir)
@@ -121,23 +132,16 @@ func (l *Lease) SyncRefs(ctx context.Context, snapshot protocol.Snapshot) (err e
 		}
 	}
 	// Preserve dropped root closures independently of the upstream ref names.
-	for _, line := range strings.Split(strings.TrimSpace(string(current)), "\n") {
-		if line == "" {
+	for _, ref := range stored {
+		if present[ref.oid] {
 			continue
 		}
-		fields := strings.Fields(line)
-		if len(fields) != 2 {
-			return fmt.Errorf("invalid cached ref")
-		}
-		if present[fields[1]] {
-			continue
-		}
-		if strings.HasPrefix(fields[0], retainedPrefix) || strings.HasPrefix(fields[0], "refs/cache/roots/") || strings.HasPrefix(fields[0], "refs/cache/upstream/") {
-			if retained[fields[1]] == 0 {
-				retained[fields[1]] = time.Now().UnixNano()
+		if strings.HasPrefix(ref.name, retainedPrefix) || strings.HasPrefix(ref.name, "refs/cache/roots/") || strings.HasPrefix(ref.name, "refs/cache/upstream/") {
+			if retained[ref.oid] == 0 {
+				retained[ref.oid] = time.Now().UnixNano()
 			}
-			desired[retainedPrefix+fields[1]] = fields[1]
-			if strings.HasPrefix(fields[0], "refs/cache/roots/") {
+			desired[retainedPrefix+ref.oid] = ref.oid
+			if strings.HasPrefix(ref.name, "refs/cache/roots/") {
 				retired++
 			}
 		}
@@ -154,22 +158,15 @@ func (l *Lease) SyncRefs(ctx context.Context, snapshot protocol.Snapshot) (err e
 	var additional int64
 	// names ends up holding every reference the transaction writes.
 	var names []string
-	for _, line := range strings.Split(strings.TrimSpace(string(current)), "\n") {
-		if line == "" {
-			continue
-		}
-		fields := strings.Fields(line)
-		if len(fields) != 2 {
-			return fmt.Errorf("invalid cached ref")
-		}
-		if oid, ok := desired[fields[0]]; ok {
-			if oid == fields[1] {
-				delete(desired, fields[0])
+	for _, ref := range stored {
+		if oid, ok := desired[ref.name]; ok {
+			if oid == ref.oid {
+				delete(desired, ref.name)
 				continue
 			}
 		} else {
-			fmt.Fprintf(&updates, "delete %s %s\n", fields[0], fields[1])
-			names = append(names, fields[0])
+			fmt.Fprintf(&updates, "delete %s %s\n", ref.name, ref.oid)
+			names = append(names, ref.name)
 		}
 	}
 	for name := range desired {

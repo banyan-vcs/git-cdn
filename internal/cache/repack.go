@@ -26,11 +26,8 @@ type RepackOptions struct {
 
 const MinimumGCRetention = 14 * 24 * time.Hour
 
-func packCount(dir string) int {
-	files, _ := filepath.Glob(filepath.Join(dir, "objects", "pack", "*.pack"))
-	return len(files)
-}
-
+// regularPackCount counts the object packs a geometric repack may rewrite:
+// those without a cruft .mtimes sidecar.
 func regularPackCount(dir string) int {
 	files, _ := filepath.Glob(filepath.Join(dir, "objects", "pack", "*.pack"))
 	count := 0
