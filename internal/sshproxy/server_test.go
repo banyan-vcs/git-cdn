@@ -65,6 +65,12 @@ type sshFixture struct {
 	lfs   func(ssh.Channel, gitCommand) uint32
 }
 
+// stats reports the sessions served locally, forwarded to the origin and
+// hydrated since the server started.
+func (s *Server) stats() (local, forwarded, hydrations uint64) {
+	return s.local.Load(), s.forwarded.Load(), s.hydrations.Load()
+}
+
 func newSSHFixture(t *testing.T, configure ...func(*config.Config)) *sshFixture {
 	return newSSHFixtureWithLFS(t, nil, configure...)
 }
@@ -231,11 +237,11 @@ func TestSSHCloneWarmReuseAndLazyUpdate(t *testing.T) {
 	f := newSSHFixture(t)
 	first, second := filepath.Join(t.TempDir(), "first"), filepath.Join(t.TempDir(), "second")
 	f.git(t, "", "clone", "--quiet", f.base, first)
-	local, _, hydrations := f.server.Stats()
+	local, _, hydrations := f.server.stats()
 	require.EqualValues(t, 1, local)
 	require.EqualValues(t, 1, hydrations)
 	f.git(t, "", "clone", "--quiet", f.base+".git", second)
-	local, _, hydrations = f.server.Stats()
+	local, _, hydrations = f.server.stats()
 	require.EqualValues(t, 2, local)
 	require.EqualValues(t, 1, hydrations)
 	require.NoError(t, os.WriteFile(filepath.Join(f.work, "file"), []byte("updated\n"), 0600))
@@ -244,11 +250,11 @@ func TestSSHCloneWarmReuseAndLazyUpdate(t *testing.T) {
 	gitFixture(t, f.work, "push", "-q", f.repo, "main")
 	f.git(t, first, "fetch", "--quiet", "origin")
 	require.Equal(t, gitFixture(t, f.work, "rev-parse", "HEAD"), gitFixture(t, first, "rev-parse", "origin/main"))
-	_, _, hydrations = f.server.Stats()
+	_, _, hydrations = f.server.stats()
 	require.EqualValues(t, 1, hydrations) // multi-round negotiation is transparently forwarded
 	third := filepath.Join(t.TempDir(), "third")
 	f.git(t, "", "clone", "--quiet", f.base, third)
-	_, _, hydrations = f.server.Stats()
+	_, _, hydrations = f.server.stats()
 	require.EqualValues(t, 2, hydrations)
 }
 
@@ -266,7 +272,7 @@ func TestSSHClonePassesOnWhenRefsExceedTheLimit(t *testing.T) {
 	first := filepath.Join(t.TempDir(), "first")
 	f.git(t, "", "clone", "--quiet", f.base, first)
 	require.Equal(t, gitFixture(t, f.work, "rev-parse", "HEAD"), gitFixture(t, first, "rev-parse", "origin/main"))
-	local, forwarded, _ := f.server.Stats()
+	local, forwarded, _ := f.server.stats()
 	require.Zero(t, local, "a session passed on was counted as served locally")
 	require.Positive(t, forwarded)
 }
@@ -354,7 +360,7 @@ func TestSSHShallowCloneAndRevocation(t *testing.T) {
 	require.Equal(t, "true", gitFixture(t, shallow, "rev-parse", "--is-shallow-repository"))
 	// Shallow fetches serve locally and enter the response pack cache;
 	// only a revoked credential must still fail below.
-	local, _, _ := f.server.Stats()
+	local, _, _ := f.server.stats()
 	require.Greater(t, local, uint64(0), "shallow clone did not serve locally")
 	f.denied.Store(true)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -435,7 +441,7 @@ func TestSSHRejectsPublicKeyAuthenticationWithExplanation(t *testing.T) {
 	})
 
 	require.Zero(t, f.connections.Load(), "public-key-only clients reached the origin")
-	local, forwarded, hydrations := f.server.Stats()
+	local, forwarded, hydrations := f.server.stats()
 	require.Zero(t, local)
 	require.Zero(t, forwarded)
 	require.Zero(t, hydrations)
@@ -462,7 +468,7 @@ func TestSSHPasswordFallbackWithPublicKeyConfigured(t *testing.T) {
 	client.Close()
 	require.Equal(t, []string{passwordOnlyBanner}, banners)
 	f.git(t, "", "clone", "--quiet", f.base, filepath.Join(t.TempDir(), "clone"))
-	local, _, hydrations := f.server.Stats()
+	local, _, hydrations := f.server.stats()
 	require.EqualValues(t, 1, local)
 	require.EqualValues(t, 1, hydrations)
 }
@@ -481,7 +487,7 @@ func TestSSHAcceptNewCloneAndChangedKeyRejection(t *testing.T) {
 	after, err := os.ReadFile(known)
 	require.NoError(t, err)
 	require.Equal(t, data, after)
-	local, _, hydrations := f.server.Stats()
+	local, _, hydrations := f.server.stats()
 	require.EqualValues(t, 2, local)
 	require.EqualValues(t, 1, hydrations)
 	other, _ := hostKey(t, t.TempDir(), "other")
@@ -493,7 +499,7 @@ func TestSSHAcceptNewCloneAndChangedKeyRejection(t *testing.T) {
 	after, err = os.ReadFile(known)
 	require.NoError(t, err)
 	require.Equal(t, wrong, after, "the changed host key was silently replaced")
-	local, _, hydrations = f.server.Stats()
+	local, _, hydrations = f.server.stats()
 	require.EqualValues(t, 2, local)
 	require.EqualValues(t, 1, hydrations)
 }

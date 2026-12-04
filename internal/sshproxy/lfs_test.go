@@ -74,7 +74,7 @@ func TestLFSAuthenticatePreservesOriginResponseAndRevocation(t *testing.T) {
 	require.Error(t, err)
 	require.Empty(t, output)
 	require.EqualValues(t, 2, calls.Load())
-	local, forwarded, hydration := f.server.Stats()
+	local, forwarded, hydration := f.server.stats()
 	require.Zero(t, local)
 	require.Zero(t, hydration)
 	require.EqualValues(t, 2, forwarded)
@@ -113,7 +113,7 @@ func TestLFSTransferStreamsBinaryEOFStderrAndExitStatus(t *testing.T) {
 		require.Equal(t, data, <-received)
 		require.Equal(t, "origin LFS transfer status\n", stderr.String())
 	}
-	local, forwarded, hydration := f.server.Stats()
+	local, forwarded, hydration := f.server.stats()
 	require.Zero(t, local)
 	require.Zero(t, hydration)
 	require.EqualValues(t, 2, forwarded)

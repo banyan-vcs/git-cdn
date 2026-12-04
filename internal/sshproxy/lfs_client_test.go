@@ -163,7 +163,7 @@ func TestNativeLFSClonePushAndExternalObjectURLs(t *testing.T) {
 	require.GreaterOrEqual(t, lfs.downloads.Load(), int64(2))
 	require.GreaterOrEqual(t, authenticate.Load(), int64(3))
 	require.Greater(t, transferAttempts.Load(), int64(0))
-	local, _, hydration := f.server.Stats()
+	local, _, hydration := f.server.stats()
 	require.EqualValues(t, 2, local)
 	require.EqualValues(t, 2, hydration)
 }
