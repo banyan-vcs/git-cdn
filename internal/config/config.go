@@ -19,6 +19,15 @@ import (
 
 type Mode string
 
+// The names a configuration may give an upstream alias, a user and an
+// authentication header. An alias is a bare identifier; a user name starts
+// with a letter, digit, underscore or dot.
+var (
+	upstreamID = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
+	userName   = regexp.MustCompile(`^[A-Za-z0-9_.][A-Za-z0-9_.-]*$`)
+	headerName = regexp.MustCompile(`^[A-Za-z0-9-]+$`)
+)
+
 const (
 	ModeSingle           Mode  = "single"
 	ModeMulti            Mode  = "multi"
@@ -181,10 +190,9 @@ func (c *Config) Validate() error {
 	default:
 		return fmt.Errorf("mode must be single or multi")
 	}
-	id := regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
 	for name, upstream := range upstreams {
 		u, err := url.Parse(upstream.URL)
-		if !id.MatchString(name) || err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") || u.User != nil || u.RawQuery != "" || u.Fragment != "" || strings.ContainsAny(u.Path, "\r\n") {
+		if !upstreamID.MatchString(name) || err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") || u.User != nil || u.RawQuery != "" || u.Fragment != "" || strings.ContainsAny(u.Path, "\r\n") {
 			return fmt.Errorf("invalid upstream %q: use a fixed HTTP(S) base URL without credentials, query or fragment", name)
 		}
 		if u.Scheme == "http" && !c.AllowInsecureHTTP && !IsLoopbackHost(u.Hostname()) {
@@ -216,10 +224,9 @@ func (c *Config) validateAuthHeaders() error {
 	if c.AuthHeaders == nil {
 		c.AuthHeaders = []string{"Authorization"}
 	}
-	header := regexp.MustCompile(`^[A-Za-z0-9-]+$`)
 	seen := make(map[string]bool)
 	for _, name := range c.AuthHeaders {
-		if !header.MatchString(name) {
+		if !headerName.MatchString(name) {
 			return fmt.Errorf("invalid authentication header %q", name)
 		}
 		key := strings.ToLower(name)
