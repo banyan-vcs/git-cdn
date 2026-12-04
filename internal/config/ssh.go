@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"net"
 	"net/url"
-	"regexp"
 	"strconv"
 	"strings"
 )
@@ -58,9 +57,8 @@ func (s *SSH) Validate() error {
 	if len(s.AllowedUsers) == 0 {
 		s.AllowedUsers = []string{"git"}
 	}
-	user := regexp.MustCompile(`^[A-Za-z0-9_.][A-Za-z0-9_.-]*$`)
 	for _, name := range s.AllowedUsers {
-		if !user.MatchString(name) {
+		if !userName.MatchString(name) {
 			return fmt.Errorf("invalid ssh allowed user")
 		}
 	}
@@ -84,14 +82,13 @@ func (s *SSH) Validate() error {
 	default:
 		return fmt.Errorf("invalid ssh mode")
 	}
-	id := regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
 	for name, u := range upstreams {
 		host, port, err := net.SplitHostPort(u.Address)
 		n, parseErr := strconv.Atoi(port)
-		if !id.MatchString(name) || err != nil || parseErr != nil || n < 1 || n > 65535 || host == "" || strings.ContainsAny(host, " /\\\r\n\x00") {
+		if !upstreamID.MatchString(name) || err != nil || parseErr != nil || n < 1 || n > 65535 || host == "" || strings.ContainsAny(host, " /\\\r\n\x00") {
 			return fmt.Errorf("invalid ssh upstream address")
 		}
-		if u.User != "" && !user.MatchString(u.User) {
+		if u.User != "" && !userName.MatchString(u.User) {
 			return fmt.Errorf("invalid ssh upstream user")
 		}
 		if u.KnownHosts == "" {
