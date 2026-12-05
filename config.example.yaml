@@ -36,3 +36,13 @@ upstream_timeout: 30s
 # To terminate HTTPS in this process, configure both:
 # tls_cert: /path/to/fullchain.pem
 # tls_key: /path/to/privkey.pem
+
+# On Linux with cgroup v2, confine each repository's Git processes to a control
+# group with limits of its own. The service fails to start when the host does not
+# provide a control group it may manage; see docs/configuration.md.
+# git_cgroup_count: 64
+# git_cgroup_memory_bytes: 4294967296 # 4 GiB per repository group
+# git_cgroup_cpu_quota_us: 200000 # 2 CPU cores per group
+# git_cgroup_total_memory_bytes: 34359738368 # 32 GiB for all Git processes
+# git_cgroup_total_cpu_quota_us: 800000 # 8 CPU cores for all Git processes
+# git_cgroup_parent: /sys/fs/cgroup/git-cdn.service # default: the service's own group

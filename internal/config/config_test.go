@@ -180,6 +180,40 @@ func TestYAMLRejectsAmbiguousAndMalformedConfiguration(t *testing.T) {
 	}
 }
 
+func TestGitCgroupSettings(t *testing.T) {
+	valid := "upstream:\n  url: https://gitlab.com\n"
+	c, err := loadYAML(t, valid+"git_cgroup_count: 32\ngit_cgroup_parent: /sys/fs/cgroup/git-cdn\ngit_cgroup_memory_bytes: 4294967296\n"+
+		"git_cgroup_cpu_quota_us: 200000\ngit_cgroup_total_memory_bytes: 34359738368\ngit_cgroup_total_cpu_quota_us: 800000\n")
+	require.NoError(t, err)
+	require.Equal(t, 32, c.GitCgroupCount)
+	require.Equal(t, "/sys/fs/cgroup/git-cdn", c.GitCgroupParent)
+	require.EqualValues(t, 4<<30, c.GitCgroupMemoryBytes)
+	require.EqualValues(t, 200000, c.GitCgroupCPUQuotaUS)
+	require.EqualValues(t, 32<<30, c.GitCgroupTotalMemoryBytes)
+	require.EqualValues(t, 800000, c.GitCgroupTotalCPUQuotaUS)
+	// Off unless groups are counted.
+	c, err = loadYAML(t, valid)
+	require.NoError(t, err)
+	require.Zero(t, c.GitCgroupCount)
+	require.Empty(t, c.GitCgroupParent)
+	require.Zero(t, c.GitCgroupMemoryBytes)
+	for _, test := range []struct{ name, body, message string }{
+		{"negative count", valid + "git_cgroup_count: -1\n", "git_cgroup_count must not be negative"},
+		{"negative memory", valid + "git_cgroup_count: 2\ngit_cgroup_memory_bytes: -1\n", "git_cgroup_memory_bytes must not be negative"},
+		{"negative total quota", valid + "git_cgroup_count: 2\ngit_cgroup_total_cpu_quota_us: -5\n", "must not be negative"},
+		{"limit without groups", valid + "git_cgroup_memory_bytes: 1024\n", "git_cgroup_memory_bytes needs git_cgroup_count"},
+		{"total limit without groups", valid + "git_cgroup_total_cpu_quota_us: 1000\n", "git_cgroup_total_cpu_quota_us needs git_cgroup_count"},
+		{"quota below the kernel minimum", valid + "git_cgroup_count: 2\ngit_cgroup_cpu_quota_us: 999\n", "git_cgroup_cpu_quota_us must be at least 1000"},
+		{"total quota below the kernel minimum", valid + "git_cgroup_count: 2\ngit_cgroup_total_cpu_quota_us: 999\n", "git_cgroup_total_cpu_quota_us must be at least 1000"},
+		{"relative parent", valid + "git_cgroup_parent: git-cdn\n", "git_cgroup_parent must be an absolute path"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			_, err := loadYAML(t, test.body)
+			require.ErrorContains(t, err, test.message)
+		})
+	}
+}
+
 func TestExampleYAMLConfigurations(t *testing.T) {
 	for _, test := range []struct {
 		path string

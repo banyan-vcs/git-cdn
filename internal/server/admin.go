@@ -11,6 +11,7 @@ import (
 
 	"gitlab.com/banyan-vcs/git-cdn/internal/buildinfo"
 	"gitlab.com/banyan-vcs/git-cdn/internal/cache"
+	"gitlab.com/banyan-vcs/git-cdn/internal/cgroup"
 	"gitlab.com/banyan-vcs/git-cdn/internal/config"
 )
 
@@ -168,6 +169,12 @@ func (s *Server) restartChanges(next config.Config) []ConfigChange {
 	changed("gc_timeout", old.GCTimeout, next.GCTimeout)
 	changed("max_concurrent_git", old.MaxConcurrentGit, next.MaxConcurrentGit)
 	changed("memory_limit_bytes", old.MemoryLimitBytes, next.MemoryLimitBytes)
+	changed("git_cgroup_count", old.GitCgroupCount, next.GitCgroupCount)
+	changed("git_cgroup_parent", old.GitCgroupParent, next.GitCgroupParent)
+	changed("git_cgroup_memory_bytes", old.GitCgroupMemoryBytes, next.GitCgroupMemoryBytes)
+	changed("git_cgroup_cpu_quota_us", old.GitCgroupCPUQuotaUS, next.GitCgroupCPUQuotaUS)
+	changed("git_cgroup_total_memory_bytes", old.GitCgroupTotalMemoryBytes, next.GitCgroupTotalMemoryBytes)
+	changed("git_cgroup_total_cpu_quota_us", old.GitCgroupTotalCPUQuotaUS, next.GitCgroupTotalCPUQuotaUS)
 	changed("allow_insecure_http", old.AllowInsecureHTTP, next.AllowInsecureHTTP)
 	changed("trusted_proxy_cidrs", old.TrustedProxyCIDRs, next.TrustedProxyCIDRs)
 	changed("allow_shared_credential_host", old.AllowSharedCredentialHost, next.AllowSharedCredentialHost)
@@ -272,16 +279,17 @@ type adminTotals struct {
 }
 
 type adminStatus struct {
-	Status            string      `json:"status"`
-	Version           string      `json:"version"`
-	Mode              string      `json:"mode"`
-	Listen            string      `json:"listen"`
-	UptimeSeconds     float64     `json:"uptime_seconds"`
-	ActiveRequests    int         `json:"active_requests"`
-	ActiveSSHSessions int         `json:"active_ssh_sessions"`
-	Cache             adminCache  `json:"cache"`
-	DiskFreeBytes     *int64      `json:"disk_free_bytes"`
-	Totals            adminTotals `json:"totals"`
+	Status            string        `json:"status"`
+	Version           string        `json:"version"`
+	Mode              string        `json:"mode"`
+	Listen            string        `json:"listen"`
+	UptimeSeconds     float64       `json:"uptime_seconds"`
+	ActiveRequests    int           `json:"active_requests"`
+	ActiveSSHSessions int           `json:"active_ssh_sessions"`
+	Cache             adminCache    `json:"cache"`
+	Cgroup            cgroup.Status `json:"cgroup"`
+	DiskFreeBytes     *int64        `json:"disk_free_bytes"`
+	Totals            adminTotals   `json:"totals"`
 }
 
 type adminAck struct {
@@ -307,6 +315,7 @@ func (s *Server) adminStatus(w http.ResponseWriter, r *http.Request) {
 		ActiveRequests:    s.ActiveRequests(),
 		ActiveSSHSessions: s.sshSessionCount(),
 		Cache:             adminCache{Entries: stats.Entries, Bytes: stats.Bytes, MaxBytes: stats.MaxBytes, ReservedBytes: stats.ReservedBytes},
+		Cgroup:            s.git.Cgroups(),
 		DiskFreeBytes:     diskFree,
 		Totals: adminTotals{LocalRequests: s.local.Load(), PassthroughRequests: s.proxied.Load(), HydratedRepositories: s.hydrated.Load(),
 			RejectedRequests: s.rejected.Load(), PackCacheHits: s.packHits.Load()},

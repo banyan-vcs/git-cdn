@@ -222,6 +222,14 @@ func New(c config.Config, logger *slog.Logger) (*Server, error) {
 	}
 	sort.Strings(s.config.AuthHeaders)
 	s.proxyAllow = append(append([]string{}, proxyHeaders...), s.config.AuthHeaders...)
+	// Last, so a start that cannot confine Git has built nothing it must
+	// take back except the store.
+	if c.GitCgroupCount > 0 {
+		if err := confineGit(c, s.git, logger); err != nil {
+			store.Close()
+			return nil, err
+		}
+	}
 	s.probes.startJanitor()
 	return s, nil
 }
@@ -282,5 +290,8 @@ func (s *Server) Close() error {
 	// Pumps stop and detach their subscribers, so in-flight transfers fall
 	// back to their own file reads instead of truncating.
 	s.fanouts.close()
-	return s.store.Close()
+	if err := s.store.Close(); err != nil {
+		return err
+	}
+	return s.git.Close()
 }

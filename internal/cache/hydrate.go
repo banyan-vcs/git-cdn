@@ -17,6 +17,7 @@ import (
 )
 
 func (l *Lease) complete(ctx context.Context, roots []string, all bool) bool {
+	ctx = l.scope(ctx)
 	args := []string{"rev-list", "--objects", "--missing=error", "--quiet"}
 	if all {
 		args = append(args, "--all")
@@ -69,6 +70,7 @@ func (l *Lease) indexedScope() bool {
 // generation then fails and the exclusive path's authoritative walk
 // rehydrates, so the cache still self-heals within one request.
 func (l *Lease) rootsCover(ctx context.Context, wants []string) bool {
+	ctx = l.scope(ctx)
 	output, err := l.store.Git.Output(ctx, l.Dir, "", "for-each-ref", "--format=%(objectname)", "refs/cache/")
 	if err != nil {
 		return false
@@ -181,6 +183,9 @@ func (l *Lease) Ensure(ctx context.Context, origin string, headers [][2]string, 
 }
 
 func (l *Lease) EnsureWith(ctx context.Context, roots []string, source HydrateSource) (hit bool, err error) {
+	// The hydration source runs under this context too, so the Git
+	// processes of a source the service did not write are confined as well.
+	ctx = l.scope(ctx)
 	started := time.Now()
 	phase := "scope"
 	// attempted marks that the fetch itself ran (and failed); a request

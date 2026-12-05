@@ -409,6 +409,17 @@ func (s *Store) acquireIdle(key string, e *entry, cancel context.CancelFunc) *Le
 	}
 }
 
+// scope makes the Git processes of ctx run in the control group of this
+// lease's repository. Without control groups it is the same context. A
+// store built without a Git runner — tests drive stages without Git —
+// confines nothing.
+func (l *Lease) scope(ctx context.Context) context.Context {
+	if l.store.Git == nil || !l.store.Git.Confined() {
+		return ctx
+	}
+	return nativegit.ForScope(ctx, l.entry.key)
+}
+
 // Release gives up the lease. A lease that served a request releases like a
 // foreground holder; see release.
 func (l *Lease) Release() {

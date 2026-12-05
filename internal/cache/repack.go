@@ -207,6 +207,7 @@ func (l *Lease) Collect(ctx context.Context) (bool, error) {
 }
 
 func (l *Lease) rewrite(ctx context.Context, collect bool, now time.Time) (bool, error) {
+	ctx = l.scope(ctx)
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}

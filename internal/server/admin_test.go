@@ -81,6 +81,12 @@ func TestAdminStatusAndScopesReportLiveState(t *testing.T) {
 	totals, ok := body["totals"].(map[string]any)
 	require.True(t, ok, "totals section missing: %v", body)
 	require.EqualValues(t, 1, totals["local_requests"])
+	// Without configured groups the Git processes are not confined, and
+	// the status says so rather than leaving the section out.
+	cgroups, ok := body["cgroup"].(map[string]any)
+	require.True(t, ok, "cgroup section missing: %v", body)
+	require.Equal(t, false, cgroups["enabled"])
+	require.EqualValues(t, 0, cgroups["memory_kills"])
 
 	// Scopes list the cached repository under its site, keyed by the
 	// directory hash and never by a repository name.
@@ -427,6 +433,26 @@ func TestActiveRequestsIncludeTheRetiredLimiter(t *testing.T) {
 		t.Fatal("the request never finished")
 	}
 	require.Eventually(t, func() bool { return s.ActiveRequests() == 0 }, 5*time.Second, 10*time.Millisecond, "a finished request stayed counted")
+}
+
+// The control groups are built when the service starts and cannot be
+// rebuilt under running Git processes: a reload reports every one of their
+// settings as pending a restart.
+func TestCgroupSettingsNeedARestart(t *testing.T) {
+	f := newFixture(t)
+	s, _ := newCDN(t, f, nil)
+	next := s.config
+	next.GitCgroupCount = 4
+	next.GitCgroupParent = "/sys/fs/cgroup/git-cdn"
+	next.GitCgroupMemoryBytes = 1 << 30
+	next.GitCgroupCPUQuotaUS = 100000
+	next.GitCgroupTotalMemoryBytes = 2 << 30
+	next.GitCgroupTotalCPUQuotaUS = 200000
+	applied, restart, err := s.ApplyConfig(next)
+	require.NoError(t, err)
+	require.Empty(t, fields(applied), "a control group setting was applied live")
+	require.Equal(t, []string{"git_cgroup_count", "git_cgroup_parent", "git_cgroup_memory_bytes", "git_cgroup_cpu_quota_us",
+		"git_cgroup_total_memory_bytes", "git_cgroup_total_cpu_quota_us"}, fields(restart))
 }
 
 // Turning the probe lifetime off drops the snapshots it kept: no janitor

@@ -19,6 +19,9 @@ const (
 	// FailureOrigin is a fetch the origin did not serve: authentication,
 	// a missing repository, a transfer that broke off.
 	FailureOrigin ErrorKind = "origin_failed"
+	// FailureMemoryKilled is a command the kernel killed for exceeding
+	// the memory limit of its control group.
+	FailureMemoryKilled ErrorKind = "memory_killed"
 )
 
 // Error is a failed Git invocation with its class. The class reaches the log

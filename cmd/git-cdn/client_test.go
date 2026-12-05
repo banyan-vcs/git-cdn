@@ -109,7 +109,17 @@ func TestStatusCommandPrintsSummary(t *testing.T) {
 	require.Contains(t, out, "cache     2 repositories, 1.0 MiB of 20.0 GiB (0.0%)")
 	require.Contains(t, out, "1.0 TiB free")
 	require.Contains(t, out, "active    1 requests, 0 ssh sessions")
+	require.Contains(t, out, "git       not confined to control groups")
 	require.Contains(t, out, "traffic   5 local, 2 passthrough, 1 hydrations, 3 pack hits, 0 rejected")
+}
+
+func TestIsolationLineDescribesTheControlGroups(t *testing.T) {
+	require.Equal(t, "git       not confined to control groups", isolationLine(isolationPayload{}))
+	require.Equal(t, "git       32 groups under /sys/fs/cgroup/git-cdn, placed by fork, 2.0 GiB and 2 CPU cores per group, 3 memory kills",
+		isolationLine(isolationPayload{Enabled: true, Parent: "/sys/fs/cgroup/git-cdn", Buckets: 32, Placement: "fork", MemoryBytes: 2 << 30, CPUQuotaUS: 200000, MemoryKills: 3}))
+	require.Equal(t, "git       4 groups under /service, placed by write, no limits", isolationLine(isolationPayload{Enabled: true, Parent: "/service", Buckets: 4, Placement: "write"}))
+	require.Equal(t, "git       8 groups under /service, placed by write, 0.5 CPU cores per group",
+		isolationLine(isolationPayload{Enabled: true, Parent: "/service", Buckets: 8, Placement: "write", CPUQuotaUS: 50000}))
 }
 
 func TestScopesCommandShowsHashNotName(t *testing.T) {

@@ -28,6 +28,11 @@ git-cdn status
 git-cdn scopes --sort access --limit 10
 ```
 
+The `git` line of `status` says whether Git processes run in control
+groups, and with [them configured](configuration.md#git-resource-isolation)
+the parent group, how processes reach theirs, the limits and the memory
+kills so far.
+
 In Docker the endpoint is inside the container, on the container's own
 loopback:
 
@@ -111,7 +116,8 @@ reloadable subset live:
   turning it off drops the stored probes)
 
 Everything else — listeners, upstreams, the SSH frontend, transport and
-TLS settings, maintenance tuning — is fixed at construction. When the
+TLS settings, the Git control groups, maintenance tuning — is fixed at
+construction. When the
 file differs from the running node on one of those, the response reports
 it by name as restart-required, and keeps reporting it on every reload
 until the node restarts into the new file. A file that fails validation

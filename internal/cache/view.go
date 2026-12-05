@@ -31,6 +31,7 @@ func (l *Lease) AncestorsAll(ctx context.Context, candidates, roots []string) bo
 // client haves naming unpushed work, tags outside the fetched history —
 // use this to keep the rest on the local path.
 func (l *Lease) AncestorsWithin(ctx context.Context, candidates, roots []string) (map[string]bool, error) {
+	ctx = l.scope(ctx)
 	candidates = uniqueOIDs(candidates)
 	if len(candidates) == 0 {
 		return nil, nil
@@ -72,6 +73,7 @@ func (l *Lease) AncestorsWithin(ctx context.Context, candidates, roots []string)
 // bisected until each part either fits or is a single commit — which is
 // outside by construction, because a covered commit prints nothing.
 func (l *Lease) commitsOutside(ctx context.Context, commits, roots []string) (map[string]bool, error) {
+	ctx = l.scope(ctx)
 	if len(commits) == 0 {
 		return nil, nil
 	}
@@ -130,6 +132,7 @@ func uniqueOIDs(values []string) []string {
 }
 
 func (l *Lease) View(ctx context.Context, snapshot protocol.Snapshot, roots []string) (string, error) {
+	ctx = l.scope(ctx)
 	view, err := os.MkdirTemp(l.store.Tmp, "view-")
 	if err != nil {
 		return "", err

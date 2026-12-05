@@ -2,6 +2,8 @@ package main
 
 import (
 	"fmt"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -21,7 +23,8 @@ type statusPayload struct {
 		MaxBytes      int64 `json:"max_bytes"`
 		ReservedBytes int64 `json:"reserved_bytes"`
 	} `json:"cache"`
-	DiskFreeBytes *int64 `json:"disk_free_bytes"`
+	Cgroup        isolationPayload `json:"cgroup"`
+	DiskFreeBytes *int64           `json:"disk_free_bytes"`
 	Totals        struct {
 		LocalRequests        uint64 `json:"local_requests"`
 		PassthroughRequests  uint64 `json:"passthrough_requests"`
@@ -29,6 +32,42 @@ type statusPayload struct {
 		RejectedRequests     uint64 `json:"rejected_requests"`
 		PackCacheHits        uint64 `json:"pack_cache_hits"`
 	} `json:"totals"`
+}
+
+type isolationPayload struct {
+	Enabled     bool   `json:"enabled"`
+	Parent      string `json:"parent"`
+	Buckets     int    `json:"buckets"`
+	Placement   string `json:"placement"`
+	MemoryBytes int64  `json:"memory_bytes"`
+	CPUQuotaUS  int64  `json:"cpu_quota_us"`
+	MemoryKills uint64 `json:"memory_kills"`
+}
+
+// isolationLine describes the control groups of the Git processes: where
+// they are, what bounds each repository and how processes reach theirs.
+func isolationLine(c isolationPayload) string {
+	if !c.Enabled {
+		return "git       not confined to control groups"
+	}
+	line := fmt.Sprintf("git       %d groups under %s, placed by %s", c.Buckets, c.Parent, c.Placement)
+	var bounds []string
+	if c.MemoryBytes > 0 {
+		bounds = append(bounds, formatBytes(c.MemoryBytes))
+	}
+	if c.CPUQuotaUS > 0 {
+		bounds = append(bounds, strconv.FormatFloat(float64(c.CPUQuotaUS)/100000, 'g', -1, 64)+" CPU cores")
+	}
+	switch {
+	case len(bounds) > 0:
+		line += ", " + strings.Join(bounds, " and ") + " per group"
+	default:
+		line += ", no limits"
+	}
+	if c.MemoryKills > 0 {
+		line += fmt.Sprintf(", %d memory kills", c.MemoryKills)
+	}
+	return line
 }
 
 func newStatusCommand() *cobra.Command {
@@ -62,6 +101,7 @@ func newStatusCommand() *cobra.Command {
 				fmt.Sprintf("cache     %d repositories, %s of %s (%.1f%%)", payload.Cache.Entries, formatBytes(payload.Cache.Bytes), formatBytes(payload.Cache.MaxBytes), share),
 				fmt.Sprintf("disk      %s", disk),
 				fmt.Sprintf("active    %d requests, %d ssh sessions", payload.ActiveRequests, payload.ActiveSSHSessions),
+				isolationLine(payload.Cgroup),
 				fmt.Sprintf("traffic   %d local, %d passthrough, %d hydrations, %d pack hits, %d rejected",
 					payload.Totals.LocalRequests, payload.Totals.PassthroughRequests, payload.Totals.HydratedRepositories, payload.Totals.PackCacheHits, payload.Totals.RejectedRequests),
 			} {
