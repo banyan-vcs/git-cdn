@@ -1,0 +1,18 @@
+# Git control groups: docker compose -f docker-compose.yml -f docker-compose.cgroup.yml up -d --build --wait
+#
+# The service confines its Git processes to control groups once the
+# configuration counts them (git_cgroup_count). Docker hands a container a
+# writable cgroup filesystem when the container is privileged, alone, and
+# arranging the groups needs root: this override adds both. The entry point
+# uses root for that arrangement only and hands the service to its
+# unprivileged user, so the service ends up with no capability at all. A
+# privileged container is still a weaker boundary than the default stack, so
+# the override stays opt-in.
+services:
+  git-cdn:
+    user: "0:0"
+    privileged: true
+    # What the entry point needs to become the service's user and to make
+    # the service's group that user's own. The base file drops everything
+    # else.
+    cap_add: [SETUID, SETGID, CHOWN]
