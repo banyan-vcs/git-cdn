@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"strings"
+	"syscall"
 	"time"
 
 	"gitlab.com/banyan-vcs/git-cdn/internal/logging"
@@ -118,7 +119,7 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request, rt route, reason 
 	// while this stream runs.
 	pool := s.pools.Load()
 	p := &httputil.ReverseProxy{
-		Transport: pool.transport,
+		Transport: resendTransport{base: pool.transport, logger: s.logger},
 		// ReverseProxy's own messages go to the standard library logger,
 		// outside the structured stream, and format the raw error. They
 		// are silenced here: a body copy error is reported by the caller
@@ -159,6 +160,41 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request, rt route, reason 
 		},
 	}
 	p.ServeHTTP(w, r)
+}
+
+// resendTransport sends a request again when the origin's connection
+// failed before any answer. The origin may close an idle keep-alive
+// connection just as the node takes it for a passthrough — after a local
+// attempt that took a while — or the connection may break. The request was
+// read and is lost, and the transport sends a POST again on its own only
+// when it wrote nothing. A request the node holds the body of carries
+// GetBody; one whose body it streams does not, and is not sent again.
+type resendTransport struct {
+	base   http.RoundTripper
+	logger *slog.Logger
+}
+
+func (t resendTransport) RoundTrip(request *http.Request) (*http.Response, error) {
+	response, err := t.base.RoundTrip(request)
+	if err == nil || request.GetBody == nil || request.Context().Err() != nil || !lostConnection(err) {
+		return response, err
+	}
+	body, err := request.GetBody()
+	if err != nil {
+		return nil, err
+	}
+	request.Body = body
+	logging.Logger(request.Context(), t.logger).LogAttrs(request.Context(), slog.LevelDebug, "upstream passthrough sent again", logging.ErrorAttrs(err)...)
+	return t.base.RoundTrip(request)
+}
+
+// lostConnection reports a connection that failed before the origin
+// answered: it closed or broke while the request was on it. What the
+// origin did with the request is unknown then, and nothing of an answer
+// reached the node.
+func lostConnection(err error) bool {
+	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE)
 }
 
 // countedBody counts the bytes streamed from the origin and keeps the

@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"fmt"
 	"io"
@@ -14,13 +15,17 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
 	"gitlab.com/banyan-vcs/git-cdn/internal/config"
 	"gitlab.com/banyan-vcs/git-cdn/internal/nativegit"
 	"gitlab.com/banyan-vcs/git-cdn/internal/protocol"
+	"gitlab.com/banyan-vcs/git-cdn/internal/testlog"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -157,6 +162,102 @@ func TestLocalResponseFailureFallsBackBeforeHeaders(t *testing.T) {
 	body := responseBody(t, r)
 	require.EqualValues(t, 1, bytes.Count(body, []byte("packfile\n")), "fallback appended a second response")
 	require.EqualValues(t, 0, s.local.Load(), "fallback appended a second response")
+}
+
+// The origin may close an idle keep-alive connection just as the node takes
+// it for a passthrough — after a local attempt that took a while — and
+// answer nothing. The request was read and is lost: the transport does not
+// send a POST again on its own. The node holds the body of such a request
+// and sends it once more.
+func TestPassthroughIsSentAgainAfterALostConnection(t *testing.T) {
+	f := newFixture(t)
+	body := fetchBody(f.tip)
+	var dropped atomic.Bool
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/git-upload-pack") {
+			data, err := io.ReadAll(r.Body)
+			if assert.NoError(t, err) {
+				r.Body = io.NopCloser(bytes.NewReader(data))
+				// The passthrough carries the client's own request; the
+				// hydration and the probe carry others.
+				if bytes.Equal(data, body) && dropped.CompareAndSwap(false, true) {
+					conn, _, err := w.(http.Hijacker).Hijack()
+					if assert.NoError(t, err) {
+						assert.NoError(t, conn.Close())
+						return
+					}
+				}
+			}
+		}
+		f.origin.Config.Handler.ServeHTTP(w, r)
+	}))
+	t.Cleanup(origin.Close)
+	// Too small for any response: the local generation fails and the
+	// request passes through.
+	_, h := newCDN(t, f, func(c *config.Config) {
+		c.Upstreams["gitlab"] = config.Upstream{URL: origin.URL + "/root"}
+		c.MaxResponseBytes = 16
+	})
+	response := postFetch(t, h.URL, "/gitlab/Group/Repo.git/git-upload-pack", body, testAuthorization, nil)
+	require.EqualValues(t, "BYPASS", response.Header.Get("X-GitCDN-Cache-Status"), "a passthrough lost on its connection was not sent again")
+	require.EqualValues(t, 1, bytes.Count(responseBody(t, response), []byte("packfile\n")), "the request was answered twice")
+	require.True(t, dropped.Load(), "the origin never saw the passthrough")
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// A request goes again for a lost connection alone, only when its body can
+// be replayed, and not once its caller is gone.
+func TestOnlyALostConnectionSendsTheRequestAgain(t *testing.T) {
+	answer := &http.Response{StatusCode: 200, Body: http.NoBody, Header: http.Header{}}
+	for _, tc := range []struct {
+		name     string
+		failure  error
+		replay   bool
+		canceled bool
+		times    int
+	}{
+		{name: "closed before the answer", failure: io.EOF, replay: true, times: 2},
+		{name: "reset before the answer", failure: fmt.Errorf("net/http: HTTP/1.x transport connection broken: %w", syscall.ECONNRESET), replay: true, times: 2},
+		{name: "a body the node streams", failure: io.EOF, times: 1},
+		{name: "another failure", failure: context.DeadlineExceeded, replay: true, times: 1},
+		{name: "the caller is gone", failure: io.EOF, replay: true, canceled: true, times: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			request := httptest.NewRequest(http.MethodPost, "http://origin/git-upload-pack", strings.NewReader("the request"))
+			if tc.replay {
+				request.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(strings.NewReader("the request")), nil }
+			}
+			ctx, cancel := context.WithCancel(request.Context())
+			defer cancel()
+			if tc.canceled {
+				cancel()
+			}
+			calls := 0
+			transport := resendTransport{base: roundTripFunc(func(sent *http.Request) (*http.Response, error) {
+				calls++
+				data, err := io.ReadAll(sent.Body)
+				require.NoError(t, err)
+				// The request arrives whole every time.
+				require.Equal(t, "the request", string(data))
+				if calls == 1 {
+					return nil, tc.failure
+				}
+				return answer, nil
+			}), logger: testlog.New(t)}
+			response, err := transport.RoundTrip(request.WithContext(ctx))
+			require.Equal(t, tc.times, calls, "times the request reached the origin")
+			if tc.times == 2 {
+				require.NoError(t, err)
+				require.Same(t, answer, response)
+			} else {
+				require.ErrorIs(t, err, tc.failure)
+				require.Nil(t, response)
+			}
+		})
+	}
 }
 
 func TestConcurrentMissHasOneHydration(t *testing.T) {
