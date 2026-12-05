@@ -31,6 +31,7 @@ jobs:
         run: |
           docker compose config --quiet
           docker compose -f docker-compose.yml -f docker-compose.ssh.yml config --quiet
+          docker compose -f docker-compose.yml -f docker-compose.cgroup.yml config --quiet
       - name: Build image
         run: docker compose -p git-cdn-ci build
       - name: Start and inspect runtime

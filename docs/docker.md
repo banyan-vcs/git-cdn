@@ -62,6 +62,22 @@ GIT_SSH_COMMAND='sshpass -f ~/.git-cdn/password ssh -p 2222' \
 
 The client owns the password/token file. The proxy receives its value over SSH and does not mount or read that file.
 
+## Git control groups
+
+The default stack cannot confine Git processes (see [Git resource isolation](configuration.md#git-resource-isolation)). Docker mounts the cgroup filesystem read-only for every container that is not privileged, and the image runs as UID 10001 without a capability. A configuration that sets `git_cgroup_count` refuses to start here and names the read-only filesystem.
+
+The override trades part of the hardening for the isolation:
+
+```sh
+cp docker/config.yaml docker/config.local.yaml  # set git_cgroup_count in the copy
+GIT_CDN_CONFIG=./docker/config.local.yaml docker compose -f docker-compose.yml -f docker-compose.cgroup.yml up -d --build --wait
+docker compose exec -T git-cdn git-cdn status
+```
+
+[docker-compose.cgroup.yml](../docker-compose.cgroup.yml) starts the container privileged and as root, and keeps three of the capabilities the base file drops: `SETUID` and `SETGID` to become the service's user, `CHOWN` to make the service's control group that user's own. The entry point spends root on one step. It moves the init process into a group of its own, hands the cpu and memory controllers down from the container's root group, makes the service's group the service user's own, and runs itself again as UID 10001. The service then starts as it does in the default stack, without a capability, and builds its Git groups below its own. `git-cdn status` names them in its `git` line.
+
+A privileged container is a weaker boundary than the default one: it reaches the host's devices and writes its control groups. The override therefore stays opt-in, and the cluster example does not include it. The isolation itself asks for less — a control group the service's user may manage — but Docker does not provide one to an unprivileged container.
+
 ## Cluster example
 
 [examples/cluster](../examples/cluster) scales the same image out behind one load balancer: HTTP and SSH leave the same DNS name, each instance keeps its own cache volume, and the SSH host key is baked into the image so every instance presents one identity. A demo origin with password SSH and anonymous HTTP makes both paths verifiable offline, an optional metrics profile brings Prometheus scraping every instance, and a landing page at `/` shows the clone commands for the address it is visited under plus live stats read from Prometheus. See the example's README for the topology, the offline variant and the key lifecycle.

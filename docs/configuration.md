@@ -263,6 +263,8 @@ of its own that it may manage:
 
 - `git_cgroup_parent` names another group instead. It has to be delegated
   to the service's user and to hold no process.
+- Docker gives a writable cgroup filesystem to privileged containers
+  alone; [docker.md](docker.md#git-control-groups) has the opt-in override.
 
 A group that hands the cpu and memory controllers down to its children
 cannot hold processes. When the service starts directly in its parent, it

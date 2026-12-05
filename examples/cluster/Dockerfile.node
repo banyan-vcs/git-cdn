@@ -24,7 +24,7 @@ RUN CGO_ENABLED=0 go build -trimpath \
   -o /out/git-cdn ./cmd/git-cdn
 
 FROM ${RUNTIME_IMAGE}
-RUN apk add --no-cache ca-certificates git openssh-client openssh-keygen \
+RUN apk add --no-cache ca-certificates git openssh-client openssh-keygen su-exec \
  && addgroup -g 10001 gitcdn \
  && adduser -D -u 10001 -G gitcdn -h /var/lib/git-cdn gitcdn \
  && mkdir -p /var/lib/git-cdn/caches /etc/git-cdn \
