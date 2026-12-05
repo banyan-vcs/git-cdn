@@ -53,6 +53,9 @@ func (s *Server) writeMetrics(w io.Writer) {
 	gauge("gitcdn_generation_flight_waits_total", s.flightWaits.Load())
 	gauge("gitcdn_auth_probe_cache_hits_total", s.probeHits.Load())
 	gauge("gitcdn_auth_probes_merged_total", s.probeMerged.Load())
+	// Zero without control groups; a repository whose responses keep
+	// failing while it climbs has a limit too small for its packing.
+	gauge("gitcdn_git_memory_kills_total", s.git.MemoryKills())
 
 	gauge("gitcdn_process_start_time_seconds", s.started.Unix())
 	overview := s.store.Overview(time.Now())

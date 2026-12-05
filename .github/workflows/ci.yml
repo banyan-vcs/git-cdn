@@ -155,6 +155,24 @@ jobs:
           fi
           exit "$status"
 
+      # The control group tests need a subtree the test process may manage:
+      # the kernel lets a process move one into a group only inside the
+      # subtree delegated to its user. The step creates one, hands the cpu
+      # and memory controllers to its children while it is still empty, and
+      # runs the tests in a child of it — the layout the tests look for.
+      # GIT_CDN_TEST_DELEGATED_CGROUP turns a missing subtree into a
+      # failure instead of a skipped test.
+      - name: Test Git control groups in a delegated subtree
+        if: matrix.go == 'module' && matrix.os == 'ubuntu-24.04'
+        run: |
+          delegated=/sys/fs/cgroup/git-cdn-test
+          sudo mkdir "$delegated"
+          echo '+cpu +memory' | sudo tee "$delegated/cgroup.subtree_control" >/dev/null
+          sudo mkdir "$delegated/run"
+          sudo chown -R "$(id -u):$(id -g)" "$delegated"
+          echo $$ | sudo tee "$delegated/run/cgroup.procs" >/dev/null
+          GIT_CDN_TEST_DELEGATED_CGROUP=1 go test -race -count=1 -timeout=5m ./internal/cgroup ./internal/nativegit
+
       - name: Flake amplification for the server package (non-blocking)
         if: matrix.os == 'macos-15' && matrix.go == 'module'
         id: amplify

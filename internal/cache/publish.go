@@ -32,6 +32,7 @@ func (l *Lease) fetchBounded(ctx context.Context, stage string, env map[string]s
 }
 
 func (l *Lease) runBounded(ctx context.Context, stage string, run func(context.Context) error) error {
+	ctx = l.scope(ctx)
 	// The ceiling is sampled at every check, not captured: a reload moves
 	// it, and that must reach a stage that is already running.
 	ceiling := func() int64 { return l.store.maxBytes.Load() }
@@ -99,6 +100,7 @@ func watchGrowth(ctx context.Context, limit func() int64, measure func() (int64,
 }
 
 func (l *Lease) publish(ctx context.Context, stage string, roots []string, exists bool) error {
+	ctx = l.scope(ctx)
 	if !exists {
 		size, err := directorySize(stage)
 		if err != nil {

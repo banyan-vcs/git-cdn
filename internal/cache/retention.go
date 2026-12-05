@@ -80,6 +80,7 @@ func readRetention(dir string) (map[string]int64, error) {
 // their last unlink. Unknown/missing metadata fails conservatively by renewing
 // the grace period. Only staged GC removes expired refs.
 func (l *Lease) expireRetained(ctx context.Context, dir string, now time.Time) ([]string, error) {
+	ctx = l.scope(ctx)
 	values, err := readRetention(dir)
 	if err != nil {
 		return nil, err

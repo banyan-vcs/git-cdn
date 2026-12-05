@@ -100,7 +100,13 @@ site prefix in multi-site mode.
 | `git_timeout` | 5m | Total local deadline, including queueing, validation, hydration, and packing |
 | `upstream_timeout` | 30s | Deadline for the live ref probe. Above 30s it also lengthens the wait for an origin's response headers; below, that wait stays 30s |
 | `auth_probe_cache_ttl` | 0s (disabled) | Lifetime for reusing a successful authorization probe; see [Authorization probes](#authorization-probes) |
-| `memory_limit_bytes` | 0 (disabled) | Go soft memory limit for the service process; the collector works harder near the limit instead of growing toward an out-of-memory kill. Bounds this process only — child Git processes and the on-disk budgets are unaffected |
+| `memory_limit_bytes` | 0 (disabled) | Go soft memory limit for the service process; the collector works harder near the limit instead of growing toward an out-of-memory kill. Bounds this process only — the on-disk budgets are unaffected, and Git processes are bounded by their control groups |
+| `git_cgroup_count` | 0 (off) | Repository control groups for the Git processes on Linux; a positive count turns the isolation on, see [Git resource isolation](#git-resource-isolation) |
+| `git_cgroup_parent` | the service's own cgroup | The cgroup the Git groups are built below; an absolute path from the root of the cgroup v2 filesystem |
+| `git_cgroup_memory_bytes` | 0 (unlimited) | Memory each repository group may use |
+| `git_cgroup_cpu_quota_us` | 0 (unlimited) | CPU each repository group may use, in microseconds per 100 ms; `100000` is one core |
+| `git_cgroup_total_memory_bytes` | 0 (unlimited) | Memory all Git processes may use together |
+| `git_cgroup_total_cpu_quota_us` | 0 (unlimited) | CPU all Git processes may use together, in the same unit |
 | `tls_cert`, `tls_key` | none | Certificate and private key for serving HTTPS directly; configured together |
 | `trusted_proxy_cidrs` | none | CIDRs of the TLS proxy in front, whose `X-Forwarded-Proto: https` is trusted |
 | `allow_insecure_http` | `false` | Permit plaintext listeners and upstreams on a controlled internal network |
@@ -199,6 +205,94 @@ slower than `git_timeout` — is not generated again for thirty seconds,
 doubling up to an hour for as long as it keeps failing. Requests for it
 pass through meanwhile instead of each repeating the failed packing.
 
+## Git resource isolation
+
+`max_concurrent_git` bounds how many Git processes run at once, and
+`memory_limit_bytes` bounds the service's own memory. Neither bounds one
+Git process. The hydration, repack or pack generation of a large
+repository is a single process that can take the node's memory and CPU,
+and every other repository on the node waits for it. On Linux with cgroup
+v2 the service confines each repository's Git processes to a control group
+with limits of its own:
+
+```yaml
+git_cgroup_count: 64
+git_cgroup_memory_bytes: 4294967296
+git_cgroup_cpu_quota_us: 200000
+```
+
+Every Git process the service starts then runs in the group of its
+repository: hydration, validation, pack generation and maintenance alike,
+over HTTP and SSH. The groups are a fixed number, and a repository always
+lands in the same one, chosen by a hash of its cache key. A group holds one
+repository or a few together, and its limits bound them as a whole, so
+count more groups than the repositories active at once. Commands that
+belong to no repository share a group of their own. Gitaly confines
+repositories the same way, and its guidance is worth reading: give the
+groups more between them than the node has, since not every repository is
+busy at the same moment.
+
+The limits are the kernel's. A Git process over `git_cgroup_memory_bytes`
+is killed, not slowed. Its request passes through to the origin — for
+maintenance, a later pass retries — the failure is logged with
+`error_reason=memory_killed`, and `gitcdn_git_memory_kills_total` counts
+it. A limit that keeps being hit on one repository is too small for its
+packing. A CPU quota throttles instead: a process over
+`git_cgroup_cpu_quota_us` runs slower and may reach `git_timeout`. A memory
+limit also bars the Git processes from swap, because with swap available
+the kernel swaps a process out rather than killing it, and it thrashes on
+instead of ending.
+
+### What the service needs from its host
+
+The groups are built below the service's own control group by default, and
+the kernel lets a process move another one into a group only inside the
+subtree delegated to its user. The service therefore needs a control group
+of its own that it may manage:
+
+- Under systemd, give the service its own unit with `Delegate=yes`. A
+  service that shares its supervisor's group with other processes cannot
+  use the isolation.
+
+  ```ini
+  [Service]
+  User=gitcdn
+  ExecStart=/usr/local/bin/git-cdn serve --config /etc/git-cdn/config.yaml
+  Delegate=yes
+  ```
+
+- `git_cgroup_parent` names another group instead. It has to be delegated
+  to the service's user and to hold no process.
+
+A group that hands the cpu and memory controllers down to its children
+cannot hold processes. When the service starts directly in its parent, it
+moves itself into a child group, `daemon/`, before the parent hands the
+controllers down; the unit's own limits still cover everything below it.
+From then on that parent takes no process that is moved into it, only one
+that is born into it. systemd removes a unit's group when the unit stops
+and creates it afresh, so a restart starts over; a supervisor that moves a
+restarted service into a group that survives the stop cannot, and the
+service needs one created for each start.
+
+Configured but unusable is a failure to start. The service reports which
+step the kernel refused and why — the group is not delegated to its user,
+it still holds other processes, or its filesystem is read-only — rather
+than run with Git processes that look confined and are not.
+`git_cgroup_count` needs Linux with cgroup v2; on another system, or on
+Linux with the controllers on a v1 hierarchy, the service does not start
+with it set. All six `git_cgroup_*` settings are read at start: a reload
+reports a change to any of them as restart-required.
+
+### Reading the state
+
+`git-cdn status` names the parent group, the number of groups, the limits
+and how processes reach their group. `/status` on the operations endpoint
+carries the same in its `cgroup` object, together with the number of
+memory kills, and the service logs `Git cgroups ready` when it starts.
+The kernel's accounting is in the groups' files below the parent:
+`cpu.stat` of a group says how long its quota throttled it, and
+`memory.events` how often it reached its limit.
+
 ## Transport and TLS
 
 The listener defaults to `127.0.0.1:8080`. Run behind a TLS reverse proxy
@@ -296,6 +390,7 @@ names a repository.
 | `gitcdn_response_fanout_subscribers_total`, `gitcdn_response_fanout_detached_total` | Responses served from one shared read of a stored pack, and readers that fell behind it and read the file themselves |
 | `gitcdn_generation_flight_waits_total` | Requests that waited for an identical pack another request was generating |
 | `gitcdn_auth_probe_cache_hits_total`, `gitcdn_auth_probes_merged_total` | Authorization probes answered from the lifetime cache, and probes that joined one already in flight |
+| `gitcdn_git_memory_kills_total` | Git processes the kernel killed for the memory limit of their control group; stays at zero without control groups |
 
 Logs omit authentication headers and upstream Git stderr.
 

@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"gitlab.com/banyan-vcs/git-cdn/internal/cgroup"
 	"gitlab.com/banyan-vcs/git-cdn/internal/logging"
 )
 
@@ -22,6 +23,9 @@ type Runner struct {
 	Binary string
 	slots  chan struct{}
 	logger *slog.Logger
+	// groups confines the Git processes to control groups; nil leaves
+	// them where the service runs.
+	groups cgroup.Confiner
 }
 
 type Option func(*Runner)
@@ -148,16 +152,44 @@ func (r *Runner) Run(ctx context.Context, dir string, stdin io.Reader, stdout io
 	// The time a terminated Git process gets to exit, and its children to
 	// let go of the pipes, before it is killed and the pipes are closed.
 	cmd.WaitDelay = 2 * time.Second
-	if err := cmd.Run(); err != nil {
+	var group cgroup.Group
+	if r.groups != nil {
+		group = r.groups.Group(scopeFrom(ctx))
+	}
+	// err is the named result on purpose: the deferred event reports it,
+	// and a shadowed one would report every failure as a success. A
+	// process that did not start has nothing of Git's to classify, so its
+	// error is returned as it is.
+	err = start(cmd, group)
+	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return err
+	}
+	if err = cmd.Wait(); err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 		if output.err != nil {
 			return fmt.Errorf("git output failed: %w", output.err)
 		}
+		if group != nil && group.Killed(err) {
+			logging.Logger(ctx, r.Logger()).WarnContext(ctx, "Git process killed by its memory limit", "command", commandName(args), "cgroup", group.Path())
+			return &Error{Kind: FailureMemoryKilled, Err: err}
+		}
 		return &Error{Kind: failureKind(problems.bytes()), Err: err}
 	}
 	return nil
+}
+
+// start runs cmd inside its control group. Without one it runs where the
+// service does.
+func start(cmd *exec.Cmd, group cgroup.Group) error {
+	if group == nil {
+		return cmd.Start()
+	}
+	return group.Start(cmd)
 }
 
 func commandName(args []string) string {

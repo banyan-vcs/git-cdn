@@ -24,6 +24,7 @@ func upstreamRef(name string) string {
 // objects already cached are retained; uncached branches are never hydrated by
 // reconciliation. Storage refs remain separate from every client's ref view.
 func (l *Lease) SyncRefs(ctx context.Context, snapshot protocol.Snapshot) (err error) {
+	ctx = l.scope(ctx)
 	started := time.Now()
 	changed := false
 	retired := 0

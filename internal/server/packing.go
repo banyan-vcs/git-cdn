@@ -18,6 +18,7 @@ import (
 	"gitlab.com/banyan-vcs/git-cdn/internal/cache"
 	"gitlab.com/banyan-vcs/git-cdn/internal/config"
 	"gitlab.com/banyan-vcs/git-cdn/internal/logging"
+	"gitlab.com/banyan-vcs/git-cdn/internal/nativegit"
 	"gitlab.com/banyan-vcs/git-cdn/internal/protocol"
 )
 
@@ -287,6 +288,9 @@ func (s *Server) storedUnderLease(ctx context.Context, scope string, key []byte,
 // bounded spool file and publishes the response-pack entry for cacheable
 // requests. It is the shared tail of the shared-lease and exclusive paths.
 func (s *Server) generateLocal(ctx context.Context, lease *cache.Lease, scope string, snapshot protocol.Snapshot, roots []string, data, key []byte) (file *responseFile, err error) {
+	if s.git.Confined() {
+		ctx = nativegit.ForScope(ctx, scope)
+	}
 	started := time.Now()
 	phase := "view"
 	packStore := "DISABLED"

@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -64,37 +65,45 @@ type Upstream struct {
 }
 
 type Config struct {
-	Mode                      Mode                `json:"mode" yaml:"mode"`
-	Listen                    string              `json:"listen" yaml:"listen"`
-	CacheDir                  string              `json:"cache_dir" yaml:"cache_dir"`
-	GitBinary                 string              `json:"git_binary" yaml:"git_binary"`
-	Upstream                  *Upstream           `json:"upstream,omitempty" yaml:"upstream,omitempty"`
-	Upstreams                 map[string]Upstream `json:"upstreams,omitempty" yaml:"upstreams,omitempty"`
-	AuthHeaders               []string            `json:"auth_headers" yaml:"auth_headers"`
-	MaxRequestBytes           int64               `json:"max_request_bytes" yaml:"max_request_bytes"`
-	MaxRefsBytes              int64               `json:"max_refs_bytes" yaml:"max_refs_bytes"`
-	MaxResponseBytes          int64               `json:"max_response_bytes" yaml:"max_response_bytes"`
-	MaxCacheBytes             int64               `json:"max_cache_bytes" yaml:"max_cache_bytes"`
-	RepackPackThreshold       int                 `json:"repack_pack_threshold" yaml:"repack_pack_threshold"`
-	RepackTimeout             string              `json:"repack_timeout" yaml:"repack_timeout"`
-	GCInterval                string              `json:"gc_interval" yaml:"gc_interval"`
-	GCRetention               string              `json:"gc_retention" yaml:"gc_retention"`
-	GCTimeout                 string              `json:"gc_timeout" yaml:"gc_timeout"`
-	MaxConcurrentGit          int                 `json:"max_concurrent_git" yaml:"max_concurrent_git"`
-	MaxConcurrentRequests     int                 `json:"max_concurrent_requests" yaml:"max_concurrent_requests"`
-	MaxRequestsPerSecond      int                 `json:"max_requests_per_second" yaml:"max_requests_per_second"`
-	MaxTempResponseBytes      int64               `json:"max_temp_response_bytes" yaml:"max_temp_response_bytes"`
-	MaxPackCacheBytes         int64               `json:"max_pack_cache_bytes" yaml:"max_pack_cache_bytes"`
-	MemoryLimitBytes          int64               `json:"memory_limit_bytes" yaml:"memory_limit_bytes"`
-	AuthProbeCacheTTL         string              `json:"auth_probe_cache_ttl" yaml:"auth_probe_cache_ttl"`
-	WriteIdleTimeout          string              `json:"write_idle_timeout" yaml:"write_idle_timeout"`
-	RequestTimeout            string              `json:"request_timeout" yaml:"request_timeout"`
-	AllowInsecureHTTP         bool                `json:"allow_insecure_http" yaml:"allow_insecure_http"`
-	TrustedProxyCIDRs         []string            `json:"trusted_proxy_cidrs" yaml:"trusted_proxy_cidrs"`
-	AllowSharedCredentialHost bool                `json:"allow_shared_credential_host" yaml:"allow_shared_credential_host"`
-	FetchTimeout              string              `json:"fetch_timeout" yaml:"fetch_timeout"`
-	GitTimeout                string              `json:"git_timeout" yaml:"git_timeout"`
-	UpstreamTimeout           string              `json:"upstream_timeout" yaml:"upstream_timeout"`
+	Mode                  Mode                `json:"mode" yaml:"mode"`
+	Listen                string              `json:"listen" yaml:"listen"`
+	CacheDir              string              `json:"cache_dir" yaml:"cache_dir"`
+	GitBinary             string              `json:"git_binary" yaml:"git_binary"`
+	Upstream              *Upstream           `json:"upstream,omitempty" yaml:"upstream,omitempty"`
+	Upstreams             map[string]Upstream `json:"upstreams,omitempty" yaml:"upstreams,omitempty"`
+	AuthHeaders           []string            `json:"auth_headers" yaml:"auth_headers"`
+	MaxRequestBytes       int64               `json:"max_request_bytes" yaml:"max_request_bytes"`
+	MaxRefsBytes          int64               `json:"max_refs_bytes" yaml:"max_refs_bytes"`
+	MaxResponseBytes      int64               `json:"max_response_bytes" yaml:"max_response_bytes"`
+	MaxCacheBytes         int64               `json:"max_cache_bytes" yaml:"max_cache_bytes"`
+	RepackPackThreshold   int                 `json:"repack_pack_threshold" yaml:"repack_pack_threshold"`
+	RepackTimeout         string              `json:"repack_timeout" yaml:"repack_timeout"`
+	GCInterval            string              `json:"gc_interval" yaml:"gc_interval"`
+	GCRetention           string              `json:"gc_retention" yaml:"gc_retention"`
+	GCTimeout             string              `json:"gc_timeout" yaml:"gc_timeout"`
+	MaxConcurrentGit      int                 `json:"max_concurrent_git" yaml:"max_concurrent_git"`
+	MaxConcurrentRequests int                 `json:"max_concurrent_requests" yaml:"max_concurrent_requests"`
+	MaxRequestsPerSecond  int                 `json:"max_requests_per_second" yaml:"max_requests_per_second"`
+	MaxTempResponseBytes  int64               `json:"max_temp_response_bytes" yaml:"max_temp_response_bytes"`
+	MaxPackCacheBytes     int64               `json:"max_pack_cache_bytes" yaml:"max_pack_cache_bytes"`
+	MemoryLimitBytes      int64               `json:"memory_limit_bytes" yaml:"memory_limit_bytes"`
+	// GitCgroup* confine the Git processes to control groups on Linux; a
+	// zero GitCgroupCount leaves them unconfined.
+	GitCgroupCount            int      `json:"git_cgroup_count" yaml:"git_cgroup_count"`
+	GitCgroupParent           string   `json:"git_cgroup_parent" yaml:"git_cgroup_parent"`
+	GitCgroupMemoryBytes      int64    `json:"git_cgroup_memory_bytes" yaml:"git_cgroup_memory_bytes"`
+	GitCgroupCPUQuotaUS       int64    `json:"git_cgroup_cpu_quota_us" yaml:"git_cgroup_cpu_quota_us"`
+	GitCgroupTotalMemoryBytes int64    `json:"git_cgroup_total_memory_bytes" yaml:"git_cgroup_total_memory_bytes"`
+	GitCgroupTotalCPUQuotaUS  int64    `json:"git_cgroup_total_cpu_quota_us" yaml:"git_cgroup_total_cpu_quota_us"`
+	AuthProbeCacheTTL         string   `json:"auth_probe_cache_ttl" yaml:"auth_probe_cache_ttl"`
+	WriteIdleTimeout          string   `json:"write_idle_timeout" yaml:"write_idle_timeout"`
+	RequestTimeout            string   `json:"request_timeout" yaml:"request_timeout"`
+	AllowInsecureHTTP         bool     `json:"allow_insecure_http" yaml:"allow_insecure_http"`
+	TrustedProxyCIDRs         []string `json:"trusted_proxy_cidrs" yaml:"trusted_proxy_cidrs"`
+	AllowSharedCredentialHost bool     `json:"allow_shared_credential_host" yaml:"allow_shared_credential_host"`
+	FetchTimeout              string   `json:"fetch_timeout" yaml:"fetch_timeout"`
+	GitTimeout                string   `json:"git_timeout" yaml:"git_timeout"`
+	UpstreamTimeout           string   `json:"upstream_timeout" yaml:"upstream_timeout"`
 	// UpstreamProxy and UpstreamCAFile shape outbound origin connections only:
 	// proxy variables from the process environment are ignored on purpose.
 	UpstreamProxy  string `json:"upstream_proxy" yaml:"upstream_proxy"`
@@ -268,6 +277,38 @@ func (c *Config) validateLimits() error {
 	// limit would thrash the collector instead of failing loudly here.
 	if c.MemoryLimitBytes < 0 {
 		return fmt.Errorf("memory_limit_bytes must not be negative")
+	}
+	if c.GitCgroupCount < 0 {
+		return fmt.Errorf("git_cgroup_count must not be negative")
+	}
+	// A limit without groups would be configured and never applied.
+	for _, limit := range []struct {
+		name  string
+		value int64
+	}{
+		{"git_cgroup_memory_bytes", c.GitCgroupMemoryBytes}, {"git_cgroup_cpu_quota_us", c.GitCgroupCPUQuotaUS},
+		{"git_cgroup_total_memory_bytes", c.GitCgroupTotalMemoryBytes}, {"git_cgroup_total_cpu_quota_us", c.GitCgroupTotalCPUQuotaUS},
+	} {
+		if limit.value < 0 {
+			return fmt.Errorf("%s must not be negative", limit.name)
+		}
+		if limit.value > 0 && c.GitCgroupCount == 0 {
+			return fmt.Errorf("%s needs git_cgroup_count", limit.name)
+		}
+	}
+	// The kernel takes no quota below a thousandth of its period.
+	for _, quota := range []struct {
+		name  string
+		value int64
+	}{{"git_cgroup_cpu_quota_us", c.GitCgroupCPUQuotaUS}, {"git_cgroup_total_cpu_quota_us", c.GitCgroupTotalCPUQuotaUS}} {
+		if quota.value > 0 && quota.value < 1000 {
+			return fmt.Errorf("%s must be at least 1000", quota.name)
+		}
+	}
+	// The path is below the cgroup v2 mount point, which is not a Windows
+	// or macOS path: it is checked the same way everywhere.
+	if c.GitCgroupParent != "" && !path.IsAbs(c.GitCgroupParent) {
+		return fmt.Errorf("git_cgroup_parent must be an absolute path")
 	}
 	if c.MaxConcurrentGit == 0 {
 		c.MaxConcurrentGit = 4
