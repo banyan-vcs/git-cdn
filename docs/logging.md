@@ -9,6 +9,7 @@ The command writes structured JSON to stderr. INFO is the default; use `--log-le
 | `upstream refs refreshed` / `upstream SSH refs refreshed` | INFO | refs phase, status for HTTP, ref_count, duration_ms |
 | `upstream passthrough completed` | INFO | reason, upstream status, upstream_response_bytes, duration_ms |
 | `upstream passthrough interrupted` | INFO | side (client_write or upstream_read), response_bytes, safe error fields |
+| `upstream passthrough sent again` | DEBUG | error_kind; the origin's connection failed before an answer, and a request whose body the node holds was sent once more |
 | `cache hydration started` / `cache objects hydrated` | INFO | cache_key, root_count, phase, duration_ms |
 | `cache hydration deferred by backoff` | DEBUG | cache_key, root_count, phase, backoff_ms |
 | `cache objects reused` / `repository lease acquired` | DEBUG | cache_key, root_count or queue_wait_ms |

@@ -150,6 +150,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	r.Body.Close()
 	r.Body = io.NopCloser(bytes.NewReader(raw))
+	// The node holds this body, so a passthrough of the request can be
+	// sent again when the origin's connection fails before an answer.
+	r.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(raw)), nil }
 	encoding := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Encoding")))
 	if encoding != "" && encoding != "identity" && encoding != "gzip" {
 		s.proxy(w, r, rt, "content-encoding")
