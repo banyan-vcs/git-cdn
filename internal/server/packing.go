@@ -180,14 +180,21 @@ func tagTarget(ref protocol.Ref) string {
 	return ref.OID
 }
 
-// localRequest keeps only the haves that name cached commits inside the
-// authorized root histories and removes the others from the request bytes.
-// A developer's unpushed commits are sent as haves before anything the
-// cache knows; they are not acknowledged by upload-pack either way, so the
-// response to the narrowed request is a superset of the original one and
-// stays correct. Upload-pack never sees a have the caller is not known to
-// hold, which keeps acknowledgement from revealing an object's existence.
-func localRequest(ctx context.Context, lease *cache.Lease, fetch protocol.Fetch, roots []string, data []byte) ([]byte, error) {
+// localRequest keeps the haves that name cached commits inside the
+// authorized root histories, or an object the snapshot advertised to this
+// caller, and removes the others from the request bytes. A developer's
+// unpushed commits are sent as haves before anything the cache knows; they
+// are not acknowledged by upload-pack either way, so the response to the
+// narrowed request is a superset of the original one and stays correct.
+// Upload-pack never sees a have the caller is not known to hold, which
+// keeps acknowledgement from revealing an object's existence.
+//
+// An advertised tip is held by whoever fetched it, and it is usually
+// newer than what is being fetched: the tag pass that follows a fetch, or
+// an unshallow, wants older commits and names the tip as a have. Upload-pack
+// told about it leaves everything under the tip out of the pack; told
+// nothing, it sends the wanted history whole.
+func localRequest(ctx context.Context, lease *cache.Lease, fetch protocol.Fetch, roots []string, snapshot protocol.Snapshot, data []byte) ([]byte, error) {
 	if len(fetch.Haves) == 0 {
 		return data, nil
 	}
@@ -195,9 +202,16 @@ func localRequest(ctx context.Context, lease *cache.Lease, fetch protocol.Fetch,
 	if err != nil {
 		return nil, err
 	}
+	advertised := make(map[string]bool, 2*len(snapshot.Refs))
+	for _, ref := range snapshot.Refs {
+		advertised[ref.OID] = true
+		if ref.Peeled != "" {
+			advertised[ref.Peeled] = true
+		}
+	}
 	return protocol.FilterRequest(data, func(line string) bool {
 		oid, ok := strings.CutPrefix(line, "have ")
-		return ok && !within[oid]
+		return ok && !within[oid] && !advertised[oid]
 	}), nil
 }
 
@@ -400,7 +414,7 @@ func (s *Server) serveShared(ctx context.Context, lease *cache.Lease, scope stri
 	// Haves outside the authorized roots are dropped from the request
 	// instead of failing it; the exclusive path reports what cannot be
 	// classified at all.
-	request, err := localRequest(ctx, lease, fetch, roots, data)
+	request, err := localRequest(ctx, lease, fetch, roots, snapshot, data)
 	if err != nil {
 		return nil, false, false, nil
 	}
@@ -591,7 +605,7 @@ func (s *Server) prepareObjects(ctx context.Context, identity, site string, fetc
 		s.hydrated.Add(1)
 	}
 	phase = "haves"
-	data, err = localRequest(ctx, lease, fetch, roots, data)
+	data, err = localRequest(ctx, lease, fetch, roots, snapshot, data)
 	if err != nil {
 		return nil, "", false, err
 	}
