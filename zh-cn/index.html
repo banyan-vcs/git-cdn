@@ -177,10 +177,10 @@
         <tr><td>discovery · ls-refs</td><td>实时代理原站，保留协议能力和 refs</td></tr>
         <tr><td>v2 fetch，want 是新鲜的 tip / tag / peeled OID</td><td>本地服务——上面的四步</td></tr>
         <tr><td>v2 fetch 带 <code>deepen</code> 或 <code>filter</code></td><td>本地服务，同一路径——指令属于请求的一部分</td></tr>
-        <tr><td>have 协商</td><td>指向已授权历史内已缓存提交的 have 参与协商，其余的从请求里剥离</td></tr>
+        <tr><td>have 协商</td><td>指向已授权历史内已缓存提交、或公告给该客户端的对象的 have 参与协商，其余的从请求里剥离；一轮里一个都不剩时，回一个 NAK</td></tr>
         <tr><td>v2 fetch 带 <code>done</code>、没有 have</td><td>生成完的响应被存储，下一个相同的请求逐字复用（<code>X-GitCDN-Pack-Cache</code>）</td></tr>
         <tr><td>want-ref · SHA-256 · v0/v1 · 未知扩展</td><td>完整回源</td></tr>
-        <tr><td>超过 4096 个 pkt-line 的命令</td><td>不解析、完整回源——refs 多过这个数的仓库照样能 clone，只是不经过缓存</td></tr>
+        <tr><td>超过 65536 个 pkt-line 的命令</td><td>不解析、完整回源——refs 多过这个数的仓库照样能 clone，只是不经过缓存</td></tr>
         <tr><td>代理无法解析的 refs 广告</td><td>fetch 回源；不会凭它从缓存服务任何对象</td></tr>
         <tr><td>push（receive-pack）· Git LFS 端点</td><td>完整回源，不缓存</td></tr>
       </tbody>
@@ -194,7 +194,7 @@
         原站响应——HIT 针对对象，不是复用的 pack</div>
     </div>
     <p style="margin-top:26px;max-width:46em;color:var(--ink-soft)">
-      这些行为由 58 个文件中的 303 个测试函数和 1 个 fuzz 入口钉死，CI
+      这些行为由 59 个文件中的 312 个测试函数和 1 个 fuzz 入口钉死，CI
       带 race 检测运行，
       用标准 Git 客户端驱动带认证的 <code>git http-backend</code>——
       <a href="https://github.com/banyan-vcs/git-cdn/blob/next/docs/testing.md">docs/testing.md</a>。</p>
@@ -240,7 +240,7 @@
         <p>做不成的事不会每个请求都重试一遍。补齐失败、响应大到生成
         不了、维护失败，各自进入退避——三十秒或一分钟起，倍增到一小
         时——期间请求直接去原站，而不是等一次重复的尝试。超过并发或
-        速率上限的请求先排队最多一秒，然后才是 503，因为 git 不会重试
+        速率上限的请求先排队最多五秒，然后才是 503，因为 git 不会重试
         503。</p></div>
       <div class="card"><h3><span class="glyph">▦</span>原生 reftable</h3>
         <p>新建缓存、补齐 staging 和请求专属视图都用 reftable（Git

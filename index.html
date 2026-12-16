@@ -188,10 +188,10 @@
         <tr><td>discovery · ls-refs</td><td>live upstream forwarding, capabilities and refs preserved</td></tr>
         <tr><td>v2 fetch, wants are fresh tip / tag / peeled OIDs</td><td>served locally — the four steps above</td></tr>
         <tr><td>v2 fetch with <code>deepen</code> or <code>filter</code></td><td>served locally, same path — the directives are part of the request</td></tr>
-        <tr><td>have negotiation</td><td>haves naming cached commits inside the authorized history are used; the others are dropped from the request</td></tr>
+        <tr><td>have negotiation</td><td>haves naming cached commits inside the authorized history, or an object advertised to the client, are used; the others are dropped from the request, and a round left with none is answered with a NAK</td></tr>
         <tr><td>v2 fetch with <code>done</code> and no haves</td><td>its completed response is stored and reused verbatim by the next identical request (<code>X-GitCDN-Pack-Cache</code>)</td></tr>
         <tr><td>want-ref · SHA-256 · v0/v1 · unknown extensions</td><td>forwarded upstream</td></tr>
-        <tr><td>command over 4096 pkt-lines</td><td>forwarded upstream unparsed — a repository with more refs than that still clones, only without the cache</td></tr>
+        <tr><td>command over 65536 pkt-lines</td><td>forwarded upstream unparsed — a repository with more refs than that still clones, only without the cache</td></tr>
         <tr><td>advertisement the proxy cannot parse</td><td>the fetch is forwarded; nothing is served from the cache on its account</td></tr>
         <tr><td>push (receive-pack) · Git LFS endpoints</td><td>forwarded upstream, uncached</td></tr>
       </tbody>
@@ -205,7 +205,7 @@
         an upstream response — HIT counts objects, not reused packs</div>
     </div>
     <p style="margin-top:26px;max-width:46em;color:var(--ink-soft)">
-      The behavior is pinned by 303 test functions across 58 files plus a
+      The behavior is pinned by 312 test functions across 59 files plus a
       fuzz target, race-enabled in CI, driving an authenticated
       <code>git http-backend</code> with standard Git clients —
       <a href="https://github.com/banyan-vcs/git-cdn/blob/next/docs/testing.md">docs/testing.md</a>.</p>
@@ -260,7 +260,7 @@
         maintenance run each back off — thirty seconds or one minute, doubling
         up to an hour — while requests go to the origin instead of waiting on
         a repeat. Requests over the concurrency or rate limits queue for up
-        to one second before a 503, because Git does not retry one.</p></div>
+        to five seconds before a 503, because Git does not retry one.</p></div>
       <div class="card"><h3><span class="glyph">▦</span>reftable-native</h3>
         <p>New caches, hydration staging and per-request views use reftable
         (Git 2.45+). Existing files-format caches keep working; conversion
