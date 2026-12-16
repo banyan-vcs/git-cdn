@@ -97,3 +97,32 @@ For a performance study:
 Put run data in ignored artifacts or an external benchmark report. Durable documentation should retain the methodology and acceptance criteria, not dated service IDs, PIDs, machine paths, fixed commit hashes or a single project's timings.
 
 SSH integration tests use a local password-authenticated SSH Git origin and standard Git/OpenSSH clients. They cover ordinary/warm clones, origin updates and subsequent cache hydration, shallow clones serving locally, access revocation and rejected paths. Unit tests cover the silence-bounded session clock (progress moves the deadline, local work is not silence, silence cancels with its cause), concurrent ref lookups sharing one origin connection, the authentication throttle, draining, which waits for running sessions rather than idle connections and closes what outlives the grace, and reaching the origin through HTTP CONNECT and SOCKS5 proxies with and without credentials. Stop tests drive the daemon with both frontends up: a response and an SSH session that are in flight when the stop signal arrives finish, a transfer that outlives the grace is closed, and closing the admin listener leaves no failed-listener record behind. `GIT_SSH_COMMAND` carries its paths with forward slashes — a shell parses the variable — so the client tests also run on Windows; there the symlink, file-lock and accept-new host-key tests remain unsupported. See [SSH requirements](ssh.md).
+
+## Performance scenarios
+
+`scripts/perf` runs such a study against a node in Docker, with standard Git clients. It needs Docker and Go and downloads nothing beyond the Go image it builds on:
+
+```sh
+scripts/perf/run.sh lan                                      # the origin on the Docker network
+scripts/perf/run.sh wan                                      # a shim before the origin: 50 ms, 20 Mbit/s
+scripts/perf/run.sh lan -sets fetch -shapes medium -repeats 2
+```
+
+One image carries one binary, `git-cdn-perf`, in four roles. `origin` serves bare repositories over smart HTTP by running `git http-backend` as CGI, so every answer costs what an origin without a cache pays. `shim` holds each response back by the configured delay and paces its body to the configured bandwidth; the node's probes and hydrations cross it like a direct client's requests. `run` generates the repositories and drives the scenarios from a third container: every Git command goes through a recording proxy that times each exchange and keeps the node's `X-GitCDN-*` headers, and a captured upload-pack request can be resent by clients that only transfer, to reach concurrency levels that real clones cannot for want of client CPU. `report` joins the results with the node's log, and `compare` puts two runs side by side. The node is built from the working tree, or taken from `PERF_NODE_BIN`, and runs with default settings and debug logging; `GIT_CDN_NODE_CONFIG` gives it another configuration.
+
+Repositories are generated in fixed shapes, to the same history every run: small (30 commits, 12 files), medium (2,000 commits, 400 files, 20 binary files), large (12,000 commits, 1,500 files, 180 MiB of binaries), wide (500 commits, 10,000 refs) and bigwide (large with 2,000 more refs); huge (500 commits, 60,000 refs) is left out of the default set and asked for by name, for the upper end of the packet budget. A case that needs a repository the node has not seen runs on a hard-linked copy. Every case runs on the node and again on the origin directly; `client-floor` clones the file path to show what the client spends on its own.
+
+| Set | What it measures |
+| --- | --- |
+| clone | First clone; clones served from a stored response; concurrency sweeps with Git clients and with replay clients |
+| stampede | First clones started together, on one repository and on sixteen |
+| shallow | `--depth 1` and `--depth 50` clones |
+| partial | `--filter=blob:none`, `blob:limit` and `tree:0` clones, a checkout of a blob:none clone, twenty blobs read one at a time |
+| fetch | Nothing new; one pushed commit, with and without its objects cached; 100 commits with binaries; a force push; unpushed local commits; a commit no ref names; a client 300 commits behind; new branches and tags; depth, deepen and unshallow from a shallow clone; a filtered fetch |
+| mixed | Clones of the small repository while the node hydrates the large one, and while four large clones stream |
+| maint | Forty pushes, each followed by a fetch |
+| scale | A hundred small repositories, each cloned twice |
+
+`git-cdn-perf run` takes `-sets`, `-shapes`, `-concurrency`, `-big-concurrency`, `-replay-concurrency`, `-repeats` and `-note`. A case repeats its concurrency level, starts its clients together and counts failures. A run leaves `results.json` (every command), `report.md` (a table per set, then what reached the origin and what the node's Git did per case), `node.log`, `stats.csv` (container CPU and memory) and `node-rss.csv` (the node process's resident set) under `bin/perf/`.
+
+Two readings of the report take care. The response column follows a command's first fetch round; the rounds after it — a lazy fetch of blobs, a later negotiation round — are counted in the column beside it. And a warm clone that takes as long on the node as on the origin is not a tie: on a local network the client's own checkout dominates, which the TTFB column and the bytes the origin sent show apart.

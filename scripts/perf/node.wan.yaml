@@ -1,0 +1,8 @@
+# The node under test in the wan profile: the origin is addressed through
+# the shim, so its delay and bandwidth apply to probes and hydrations too.
+mode: single
+upstream:
+  url: http://shim:8080/git
+listen: 0.0.0.0:8080
+allow_insecure_http: true
+cache_dir: /var/lib/git-cdn/caches

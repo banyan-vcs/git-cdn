@@ -127,7 +127,7 @@ go test -race ./...
 go vet ./...
 ```
 
-303 test functions across 58 files plus a fuzz target; CI runs
+305 test functions across 59 files plus a fuzz target; CI runs
 `go test -race` on Linux and macOS against an authenticated
 `git http-backend` with standard Git clients ([docs/testing.md](docs/testing.md)).
 

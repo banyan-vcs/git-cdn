@@ -1,0 +1,96 @@
+# The performance stack: an origin, the node under test and the client
+# driver, from one image. run.sh builds the binaries and drives it:
+#
+#   scripts/perf/run.sh lan    # the origin on the Docker network
+#   scripts/perf/run.sh wan    # a delay and bandwidth shim before it
+#
+# The CPU shares keep the client from crowding out the node: on a four-CPU
+# Docker VM the origin, the node and the driver get 1, 1.5 and 1.5.
+name: git-cdn-perf
+
+services:
+  origin:
+    image: git-cdn-perf/toolkit:local
+    build:
+      context: ${PERF_IMAGE_DIR:?run.sh sets PERF_IMAGE_DIR}
+    command:
+      - git-cdn-perf
+      - origin
+      - -root
+      - /srv/git
+      - -listen
+      - ":80"
+    volumes:
+      - origin-data:/srv/git
+    cpus: ${PERF_ORIGIN_CPUS:-1}
+    healthcheck:
+      test: [CMD, curl, -fsS, "http://127.0.0.1/healthz"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  # The wan profile only: every response from the origin waits this long
+  # for its headers and flows at this rate.
+  shim:
+    image: git-cdn-perf/toolkit:local
+    profiles: [wan]
+    command:
+      - git-cdn-perf
+      - shim
+      - -listen
+      - ":8080"
+      - -upstream
+      - http://origin:80
+      - -delay
+      - ${PERF_WAN_DELAY:-50ms}
+      - -mbit
+      - ${PERF_WAN_MBIT:-20}
+    depends_on:
+      origin:
+        condition: service_healthy
+
+  node:
+    image: git-cdn-perf/toolkit:local
+    command:
+      - git-cdn
+      - serve
+      - --config
+      - /etc/git-cdn/config.yaml
+      - --log-level
+      - DEBUG
+    volumes:
+      - node-cache:/var/lib/git-cdn
+      - type: bind
+        source: ${GIT_CDN_NODE_CONFIG:-./node.yaml}
+        target: /etc/git-cdn/config.yaml
+        read_only: true
+        bind:
+          create_host_path: false
+    cpus: ${PERF_NODE_CPUS:-1.5}
+    depends_on:
+      origin:
+        condition: service_healthy
+    healthcheck:
+      test: [CMD, curl, -fsS, "http://127.0.0.1:8080/healthz"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  driver:
+    image: git-cdn-perf/toolkit:local
+    command:
+      - git-cdn-perf
+      - run
+    volumes:
+      - origin-data:/srv/git
+      - type: bind
+        source: ${PERF_OUT:?run.sh sets PERF_OUT}
+        target: /out
+    cpus: ${PERF_DRIVER_CPUS:-1.5}
+    depends_on:
+      node:
+        condition: service_healthy
+
+volumes:
+  origin-data:
+  node-cache:

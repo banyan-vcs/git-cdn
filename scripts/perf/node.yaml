@@ -1,0 +1,9 @@
+# The node under test, every setting at its default: the scenarios measure
+# the defaults. The wan profile's node.wan.yaml differs only in addressing
+# the origin through the shim.
+mode: single
+upstream:
+  url: http://origin:80/git
+listen: 0.0.0.0:8080
+allow_insecure_http: true
+cache_dir: /var/lib/git-cdn/caches
