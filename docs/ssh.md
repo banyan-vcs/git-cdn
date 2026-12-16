@@ -86,7 +86,7 @@ V2 discovery and client ls-refs are relayed. A supported fetch with `done` can u
 
 Completed local responses spool before commitment, preserving fallback after generation failure. The SSH command then closes with a successful exit status, as native upload-pack does after a completed fetch. A negotiation-only fetch switches the remaining session to upstream passthrough; the proxy does not mix origin negotiation state with local state. Ordinary incremental Git fetch may take this path. A later complete clone can hydrate and reuse the updated cache.
 
-Shallow and filtered fetches are served locally like any other supported fetch. Unknown extensions, unadvertised wants, SHA-256, v0/v1 and push stay on the origin; haves that name commits outside the cached, authorized history are dropped from the request instead of sending the whole fetch upstream. Passthrough streams bidirectionally with stderr, EOF and exit status. Session framing is handled separately from the stateless HTTP frontend.
+Shallow and filtered fetches are served locally like any other supported fetch. Unknown extensions, unadvertised wants, SHA-256, v0/v1 and push stay on the origin; haves that name commits outside the cached, authorized history are dropped from the request instead of sending the whole fetch upstream, and a round left with no have at all is answered with a NAK rather than a packfile (see [Design](design.md)). Passthrough streams bidirectionally with stderr, EOF and exit status. Session framing is handled separately from the stateless HTTP frontend.
 
 ## Windows clients
 
