@@ -284,6 +284,43 @@ func (s *Server) storedUnderLease(ctx context.Context, scope string, key []byte,
 	return nil
 }
 
+// negotiationReply is the acknowledgment round the node answers itself.
+// The client sent haves and no done, so it waits for acknowledgments
+// before its next round, and the node dropped every have: upload-pack would
+// see a request without haves and answer with the packfile at once, which
+// a client that asked for acknowledgments rejects. Nothing is common, so
+// the round is a NAK, and the client goes on to send what else it holds —
+// a developer's first round of haves can be nothing but unpushed commits.
+func negotiationReply(fetch protocol.Fetch, request []byte) ([]byte, bool) {
+	if fetch.Done || len(fetch.Haves) == 0 {
+		return nil, false
+	}
+	remaining, err := protocol.ParseFetch(request)
+	if err != nil || len(remaining.Haves) > 0 {
+		return nil, false
+	}
+	return protocol.NegotiationReply(), true
+}
+
+// replyFile holds a response the node wrote itself, in the shape of one
+// upload-pack produced.
+func (s *Server) replyFile(reply []byte) (*responseFile, error) {
+	output, err := os.CreateTemp(s.store.Tmp, "response-")
+	if err != nil {
+		return nil, err
+	}
+	file := &responseFile{file: output, budget: s.responses, limit: s.config.MaxResponseBytes}
+	if _, err := file.Write(reply); err != nil {
+		file.Close()
+		return nil, err
+	}
+	if _, err := file.Seek(0, io.SeekStart); err != nil {
+		file.Close()
+		return nil, err
+	}
+	return file, nil
+}
+
 // generateLocal builds the request's ref view, runs upload-pack into a
 // bounded spool file and publishes the response-pack entry for cacheable
 // requests. It is the shared tail of the shared-lease and exclusive paths.
@@ -366,6 +403,13 @@ func (s *Server) serveShared(ctx context.Context, lease *cache.Lease, scope stri
 	request, err := localRequest(ctx, lease, fetch, roots, data)
 	if err != nil {
 		return nil, false, false, nil
+	}
+	if reply, ok := negotiationReply(fetch, request); ok {
+		file, err := s.replyFile(reply)
+		if err != nil {
+			return nil, false, false, err
+		}
+		return file, true, false, nil
 	}
 	if fetch.IncludeTag {
 		tags, err := tagRoots(ctx, lease, snapshot, fetch.Wants)
@@ -550,6 +594,19 @@ func (s *Server) prepareObjects(ctx context.Context, identity, site string, fetc
 	data, err = localRequest(ctx, lease, fetch, roots, data)
 	if err != nil {
 		return nil, "", false, err
+	}
+	if reply, ok := negotiationReply(fetch, data); ok {
+		file, err = s.replyFile(reply)
+		if err != nil {
+			return nil, "", false, err
+		}
+		s.generations.done(failure)
+		s.served(scope, site, snapshot)
+		status = "MISS"
+		if hit {
+			status = "HIT"
+		}
+		return file, status, false, nil
 	}
 	if fetch.FullFetch() {
 		phase = "sync_refs"

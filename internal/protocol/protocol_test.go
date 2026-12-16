@@ -63,6 +63,12 @@ func TestPartialDirectivesAreLocalButNotFullFetches(t *testing.T) {
 	}
 }
 
+// The acknowledgment round that answers haves none of which the cache
+// holds is framed as upload-pack frames a round with nothing in common.
+func TestNegotiationReplyIsANAKRound(t *testing.T) {
+	require.Equal(t, append(Encode("acknowledgments\n"), append(Encode("NAK\n"), "0000"...)...), NegotiationReply())
+}
+
 func TestFullFetchOnlyReconcilesCompleteInitialRequests(t *testing.T) {
 	oid := strings.Repeat("a", 40)
 	for _, test := range []struct {

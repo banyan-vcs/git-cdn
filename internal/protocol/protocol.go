@@ -189,6 +189,17 @@ func ParseFetch(data []byte) (Fetch, error) {
 	return f, fmt.Errorf("request must end with flush")
 }
 
+// NegotiationReply is the acknowledgment round that answers a request whose
+// haves named nothing the repository holds: no commit is common, and the
+// client is to send its next round.
+func NegotiationReply() []byte {
+	var reply bytes.Buffer
+	reply.Write(Encode("acknowledgments\n"))
+	reply.Write(Encode("NAK\n"))
+	reply.WriteString("0000")
+	return reply.Bytes()
+}
+
 // FullFetch identifies initial unfiltered requests. Git does not distinguish a
 // clone from a fetch into an empty repository on the wire.
 func (f Fetch) FullFetch() bool {

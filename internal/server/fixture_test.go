@@ -32,16 +32,27 @@ const testAuthorization = "Basic dGVzdDp0b2tlbg=="
 
 func testGit(t *testing.T, dir string, args ...string) string {
 	t.Helper()
+	return testGitEnv(t, dir, nil, args...)
+}
+
+// testGitEnv is testGit with extra environment, for what no command line
+// sets: the dates of a commit, which Git's negotiation orders by.
+func testGitEnv(t *testing.T, dir string, extra map[string]string, args ...string) string {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = dir
-	env := nativegit.Environment(map[string]string{
+	setting := map[string]string{
 		"GIT_AUTHOR_NAME": "CDN Test", "GIT_AUTHOR_EMAIL": "test@example.invalid",
 		"GIT_COMMITTER_NAME": "CDN Test", "GIT_COMMITTER_EMAIL": "test@example.invalid",
 		"GIT_CONFIG_COUNT": "2", "GIT_CONFIG_KEY_0": "http.extraHeader", "GIT_CONFIG_VALUE_0": "Authorization: " + testAuthorization,
 		"GIT_CONFIG_KEY_1": "protocol.version", "GIT_CONFIG_VALUE_1": "2",
-	})
+	}
+	for key, value := range extra {
+		setting[key] = value
+	}
+	env := nativegit.Environment(setting)
 	// This helper emulates clients and origin tooling, not the service: lazy
 	// fetching stays enabled so partial clones can fetch missing objects.
 	filtered := env[:0]

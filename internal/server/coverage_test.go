@@ -114,6 +114,62 @@ func TestUnpushedCommitsInHavesStayLocal(t *testing.T) {
 	require.Equal(t, "local work", testGit(t, client, "log", "-1", "--format=%s", "wip"))
 }
 
+// Git's first negotiation round carries sixteen haves, the newest by
+// committer date. A client with more unpushed commits than that sends
+// nothing the cache knows, and the node still has to answer the round with
+// acknowledgments: upload-pack, given the request without its haves, answers
+// with the packfile at once, and a client that asked for acknowledgments
+// stops on that. The round is a NAK, and the next one carries the commits
+// the cache does know.
+func TestFetchWhoseFirstHavesAreAllUnpushedIsAnswered(t *testing.T) {
+	f := newFixture(t)
+	s, h := newCDN(t, f, nil)
+	client := filepath.Join(t.TempDir(), "client")
+	testGit(t, "", "clone", "--quiet", h.URL+"/gitlab/Group/Repo.git", client)
+	f.commit(t, "updated")
+	testGit(t, f.work, "push", "--quiet", f.repo, "main")
+	// A have on the want's ancestry ends the negotiation in its round, so
+	// the local commits are dated after everything the cache holds. On a
+	// fast machine every commit here would share one second, and the walk
+	// could pick the cache's own commit among the first sixteen.
+	for i := range 20 {
+		date := fmt.Sprintf("%d +0000", time.Now().Add(time.Hour+time.Duration(i)*time.Second).Unix())
+		testGitEnv(t, client, map[string]string{"GIT_AUTHOR_DATE": date, "GIT_COMMITTER_DATE": date},
+			"commit", "--quiet", "--allow-empty", "-m", fmt.Sprintf("local work %d", i))
+	}
+	local, proxied := s.local.Load(), s.proxied.Load()
+	testGit(t, client, "fetch", "--quiet", "origin")
+	require.Equal(t, f.tip, testGit(t, client, "rev-parse", "origin/main"), "fetch did not reach the new tip")
+	// Every round was served locally, the acknowledgment round and the pack
+	// among them; discovery and ls-refs are the only requests that went
+	// upstream.
+	require.GreaterOrEqual(t, s.local.Load(), local+2, "a fetch with unpushed commits was not answered locally")
+	require.Equal(t, proxied+2, s.proxied.Load(), "a negotiation round was forwarded")
+}
+
+// The round is the same wherever the unknown haves come from — a force
+// push, a fetch of tags older than the client's tip — so it is pinned on
+// the wire: the bytes are what upload-pack sends when nothing is common.
+func TestANegotiationRoundWithoutAKnownHaveIsANAK(t *testing.T) {
+	f := newFixture(t)
+	s, h := newCDN(t, f, nil)
+	path := "/gitlab/Group/Repo.git/git-upload-pack"
+	responseBody(t, postFetch(t, h.URL, path, fetchBody(f.tip), testAuthorization, nil))
+	var request bytes.Buffer
+	request.Write(protocol.Encode("command=fetch\n"))
+	request.WriteString("0001")
+	for _, line := range []string{"thin-pack", "no-progress", "ofs-delta", "include-tag", "want " + f.tip, "have " + strings.Repeat("ab", 20)} {
+		request.Write(protocol.Encode(line + "\n"))
+	}
+	request.WriteString("0000")
+	local, proxied := s.local.Load(), s.proxied.Load()
+	r := postFetch(t, h.URL, path, request.Bytes(), testAuthorization, nil)
+	require.Equal(t, "0014acknowledgments\n0008NAK\n0000", string(responseBody(t, r)), "the round was not answered with the NAK upload-pack sends")
+	require.Equal(t, "HIT", r.Header.Get("X-GitCDN-Cache-Status"))
+	require.Equal(t, local+1, s.local.Load(), "the round was not counted as served locally")
+	require.Equal(t, proxied, s.proxied.Load(), "the round was forwarded")
+}
+
 // A hydration that fails is not repeated for every request: the scope backs
 // off, and requests inside the backoff pass through without waiting.
 func TestHydrationFailureBacksOff(t *testing.T) {
