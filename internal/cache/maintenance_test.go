@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -131,6 +132,42 @@ func TestBackgroundRepackWaitsForQueuedRepositoryLease(t *testing.T) {
 	defer lease.Release()
 	require.Less(t, packCount(lease.Dir), before)
 	require.True(t, lease.complete(context.Background(), roots, false))
+}
+
+// A request that preempts maintenance stops its completeness walk. The
+// repack reports that as a cancellation — logged at DEBUG, counted for
+// nothing — not as an incomplete repository, which would be a warning.
+func TestPreemptedCompletenessWalkIsACancellation(t *testing.T) {
+	s := testStore(t, 1<<20)
+	g, err := nativegit.New("git", 1)
+	require.NoError(t, err)
+	s.Git = g
+	l := testLease(t, s, "a")
+	defer l.Release()
+	_, err = l.rewrite(&stoppedWhenWatched{Context: context.Background(), stopped: make(chan struct{})}, false, time.Now())
+	require.ErrorIs(t, err, context.Canceled)
+}
+
+// stoppedWhenWatched cancels itself the first time the Git runner waits on
+// it, as a waiting request stops the walk of a maintenance run.
+type stoppedWhenWatched struct {
+	context.Context
+	stopped chan struct{}
+	once    sync.Once
+}
+
+func (c *stoppedWhenWatched) Done() <-chan struct{} {
+	c.once.Do(func() { close(c.stopped) })
+	return c.stopped
+}
+
+func (c *stoppedWhenWatched) Err() error {
+	select {
+	case <-c.stopped:
+		return context.Canceled
+	default:
+		return nil
+	}
 }
 
 func TestOlderQueuedSnapshotDoesNotRegressSynchronizedRefs(t *testing.T) {

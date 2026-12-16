@@ -212,6 +212,11 @@ func (l *Lease) rewrite(ctx context.Context, collect bool, now time.Time) (bool,
 		return false, err
 	}
 	if !l.complete(ctx, nil, true) {
+		// A waiting request cancels the walk; the repository is not
+		// incomplete, and the attempt must count for nothing.
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
 		return false, fmt.Errorf("cannot repack an incomplete repository")
 	}
 	oldFiles, err := os.ReadDir(filepath.Join(l.Dir, "objects", "pack"))
