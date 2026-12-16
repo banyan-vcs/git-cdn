@@ -90,8 +90,8 @@ site prefix in multi-site mode.
 | `max_refs_bytes` | 16 MiB | Internal ls-refs response limit; a larger advertisement sends the fetch upstream |
 | `max_response_bytes` | 1 GiB | Local response spool limit; a larger response passes through and is not attempted again until its backoff passes |
 | `max_concurrent_git` | 4 | Native Git process concurrency |
-| `max_concurrent_requests` | 16 | Active Git requests, held through parsing, passthrough and response transfer |
-| `max_requests_per_second` | 64 | Instance-wide rate, with an initial burst of the same size; requests over it queue for up to one second |
+| `max_concurrent_requests` | 64 | Active Git requests, held through parsing, passthrough and response transfer |
+| `max_requests_per_second` | 256 | Instance-wide rate, with an initial burst of the same size; requests over it queue for up to five seconds, four bursts at most |
 | `max_temp_response_bytes` | 4 GiB | Total bytes in unfinished local responses, released after file deletion |
 | `max_pack_cache_bytes` | 1 GiB | Per-repository budget for verbatim response-pack reuse; `0` applies the default, a negative value disables it |
 | `write_idle_timeout` | 30s | Deadline for each write/flush and for each read of a request body; progressing transfers refresh it |
@@ -165,12 +165,12 @@ authorized history are dropped from the request rather than sent upstream.
 Gzip v2 requests are decoded for inspection and forwarded with their
 original compressed body; other encodings forward as-is. Canonical
 redirects within the trusted upstream base path are rewritten to the CDN.
-Git requests over the concurrency or rate limits queue for up to one
-second — Git does not retry a 503, so a short burst fails no clone — and
-return 503 with `Retry-After: 1` when capacity has not freed up by then.
-The queue holds one burst of waiting requests; requests beyond it are
-rejected at once. Health and metrics requests do not consume Git request
-slots. A client that stops sending its request body is disconnected after
+Git requests over the concurrency or rate limits queue for up to five
+seconds — Git does not retry a 503, so a burst that lasts a few seconds
+would otherwise fail clones and CI jobs — and return 503 with
+`Retry-After: 1` when capacity has not freed up by then. The queue holds
+four bursts of waiting requests; requests beyond it are rejected at once.
+Health and metrics requests do not consume Git request slots. A client that stops sending its request body is disconnected after
 `write_idle_timeout`; there is no absolute limit on how long an upload may
 take while it keeps making progress.
 

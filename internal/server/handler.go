@@ -229,6 +229,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.proxy(w, r, rt, "local-unavailable")
 		return
 	}
+	// The response is the node's own from here on. The request's bytes are
+	// not read again, and a transfer to a slow client would hold them —
+	// up to twice the request limit each — for as long as it lasts.
+	r.Body, r.GetBody = http.NoBody, nil
+	raw, data = nil, nil
 	w.Header().Set("Content-Type", "application/x-git-upload-pack-result")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-GitCDN-Cache-Status", status)
