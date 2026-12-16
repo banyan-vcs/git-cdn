@@ -11,21 +11,30 @@ import (
 	"time"
 )
 
-// admissionWait bounds how long a request queues for a slot or a rate
-// token. Git does not retry a 503, so a burst that is over the limits for
-// a fraction of a second would otherwise fail clones and CI jobs; the
-// waiting room holds one burst, which the rate can serve within the wait.
-const admissionWait = time.Second
+// Admission queues a request briefly instead of rejecting it. Git does not
+// retry a 503, so a burst over the limits would otherwise fail clones and
+// CI jobs. The waiting room holds admissionBursts bursts of the rate, and
+// admissionWait covers their drain with a second to spare: the last of a
+// full room is admitted. A request beyond the room is rejected at once
+// instead of piling up connections.
+const (
+	admissionWait   = 5 * time.Second
+	admissionBursts = 4
+	// admissionSlack lands a token-bound waiter's wake just after the
+	// token has accrued, so it does not wake a second time for it.
+	admissionSlack = 5 * time.Millisecond
+)
 
 type requestLimiter struct {
 	slots chan struct{}
-	// queue is the waiting room: at most one burst waits, and requests
-	// beyond it are rejected at once instead of piling up connections.
-	queue   chan struct{}
-	mu      sync.Mutex
-	tokens  float64
-	rate    int
-	updated time.Time
+	// queue is the waiting room. entered and left count the requests
+	// that have joined it and left it, which tells a waiter its place.
+	queue         chan struct{}
+	mu            sync.Mutex
+	tokens        float64
+	rate          int
+	updated       time.Time
+	entered, left int
 	// changed is closed and recreated on every release, waking waiters
 	// that queue for a slot.
 	changed chan struct{}
@@ -33,7 +42,7 @@ type requestLimiter struct {
 }
 
 func newRequestLimiter(concurrency, rate int) *requestLimiter {
-	return &requestLimiter{slots: make(chan struct{}, concurrency), queue: make(chan struct{}, rate), tokens: float64(rate), rate: rate, updated: time.Now(), changed: make(chan struct{}), wait: admissionWait}
+	return &requestLimiter{slots: make(chan struct{}, concurrency), queue: make(chan struct{}, rate*admissionBursts), tokens: float64(rate), rate: rate, updated: time.Now(), changed: make(chan struct{}), wait: admissionWait}
 }
 
 // takeAcquire admits a request at once when both a token and a slot are free.
@@ -67,12 +76,25 @@ func (l *requestLimiter) acquire(ctx context.Context) bool {
 	if l.tryAcquire(now) {
 		return true
 	}
+	l.mu.Lock()
+	l.entered++
+	joined := false
 	select {
 	case l.queue <- struct{}{}:
-		defer func() { <-l.queue }()
+		joined = true
 	default:
+		l.left++
+	}
+	l.mu.Unlock()
+	if !joined {
 		return false
 	}
+	defer func() {
+		<-l.queue
+		l.mu.Lock()
+		l.left++
+		l.mu.Unlock()
+	}()
 	deadline := now.Add(l.wait)
 	for {
 		now = time.Now()
@@ -83,15 +105,20 @@ func (l *requestLimiter) acquire(ctx context.Context) bool {
 			return false
 		}
 		l.mu.Lock()
-		changed := l.changed
+		var changed <-chan struct{}
 		var wake <-chan time.Time
-		// Token-bound: wake when the next token has accrued. Slot-bound:
-		// only a release changes anything.
 		if l.tokens < 1 {
-			delay := time.Duration((1 - l.tokens) / float64(l.rate) * float64(time.Second))
-			timer := time.NewTimer(min(delay, time.Until(deadline)))
+			// Token-bound: wake when a token is this request's turn,
+			// after the requests ahead of it have taken theirs. A slot
+			// changing hands would not admit it, and waking every
+			// waiter for every token would cost more than serving them.
+			owed := max(0, float64(l.entered-l.left)-l.tokens)
+			timer := time.NewTimer(min(time.Duration(owed/float64(l.rate)*float64(time.Second))+admissionSlack, time.Until(deadline)))
 			wake = timer.C
 			defer timer.Stop()
+		} else {
+			// Slot-bound: only a release changes anything.
+			changed = l.changed
 		}
 		l.mu.Unlock()
 		select {
