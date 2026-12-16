@@ -264,7 +264,9 @@ func TestAdmissionQueuesShortBurst(t *testing.T) {
 		return counts
 	}
 	require.Equal(t, map[int]int{200: 6}, burst(6), "a burst the rate can absorb within the wait was rejected")
-	flood := burst(12)
+	// A burst and a full waiting room — four more bursts — are served;
+	// what comes beyond the room is rejected at once.
+	flood := burst(24)
 	require.Positive(t, flood[200], "no request was admitted under a flood")
 	require.Positive(t, flood[503], "requests piled up beyond the waiting room")
 	require.Zero(t, s.requests.Load().active(), "admission slots leaked")

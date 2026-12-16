@@ -317,10 +317,10 @@ func (c *Config) validateLimits() error {
 		return fmt.Errorf("max_concurrent_git must be positive")
 	}
 	if c.MaxConcurrentRequests == 0 {
-		c.MaxConcurrentRequests = 16
+		c.MaxConcurrentRequests = 64
 	}
 	if c.MaxRequestsPerSecond == 0 {
-		c.MaxRequestsPerSecond = 64
+		c.MaxRequestsPerSecond = 256
 	}
 	if c.MaxConcurrentRequests < 1 || c.MaxRequestsPerSecond < 1 {
 		return fmt.Errorf("request concurrency and rate limits must be positive")
