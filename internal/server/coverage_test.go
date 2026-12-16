@@ -170,6 +170,41 @@ func TestANegotiationRoundWithoutAKnownHaveIsANAK(t *testing.T) {
 	require.Equal(t, proxied, s.proxied.Load(), "the round was forwarded")
 }
 
+// A client that holds an advertised tip names it as a have when it fetches
+// something older: the tag pass after a fetch, or after an unshallow. The
+// tip is outside the wanted history, but it was advertised to the client.
+// Kept for upload-pack, it is acknowledged and what the client has stays
+// out of the pack. Dropped, upload-pack sends the wanted history whole —
+// on the benchmark repository, the hundred megabytes an unshallow had
+// just delivered.
+func TestAnAdvertisedTipSentAsAHaveIsAcknowledged(t *testing.T) {
+	f := newFixture(t)
+	// A release with a payload a pack cannot shrink.
+	payload := make([]byte, 512<<10)
+	_, err := rand.Read(payload)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(f.work, "release.bin"), payload, 0600))
+	testGit(t, f.work, "add", "release.bin")
+	testGit(t, f.work, "commit", "--quiet", "-m", "release")
+	testGit(t, f.work, "tag", "-a", "v2", "-m", "second release")
+	release := testGit(t, f.work, "rev-parse", "v2^{}")
+	f.commit(t, "second")
+	testGit(t, f.work, "push", "--quiet", f.repo, "main")
+	testGit(t, f.work, "push", "--quiet", f.repo, "refs/tags/v2")
+	_, h := newCDN(t, f, nil)
+	testGit(t, "", "clone", "--quiet", h.URL+"/gitlab/Group/Repo.git", filepath.Join(t.TempDir(), "client"))
+	var request bytes.Buffer
+	request.Write(protocol.Encode("command=fetch\n"))
+	request.WriteString("0001")
+	for _, line := range []string{"thin-pack", "no-progress", "ofs-delta", "want " + release, "have " + f.tip, "done"} {
+		request.Write(protocol.Encode(line + "\n"))
+	}
+	request.WriteString("0000")
+	r := postFetch(t, h.URL, "/gitlab/Group/Repo.git/git-upload-pack", request.Bytes(), testAuthorization, nil)
+	require.Equal(t, "HIT", r.Header.Get("X-GitCDN-Cache-Status"))
+	require.Less(t, len(responseBody(t, r)), 4096, "the pack carried what the client said it holds")
+}
+
 // A hydration that fails is not repeated for every request: the scope backs
 // off, and requests inside the backoff pass through without waiting.
 func TestHydrationFailureBacksOff(t *testing.T) {

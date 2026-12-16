@@ -29,7 +29,7 @@ discovery 和客户端 ls-refs 始终发往原站。want 为当前广播 OID 的
 | discovery、ls-refs | 实时代理原站，保留协议能力和 refs |
 | v2 fetch，want 是新鲜的 tip / tag / peeled OID | 本地：鉴权 → 校验 → 补齐 → upload-pack |
 | v2 fetch 带 `deepen` 或 `filter` | 本地，同一路径；指令属于请求的一部分 |
-| have 协商 | 指向已授权历史内已缓存提交的 have 参与协商，其余的从请求里剥离 |
+| have 协商 | 指向已授权历史内已缓存提交、或公告给该客户端的对象的 have 参与协商，其余的从请求里剥离 |
 | want-ref、SHA-256、v0/v1、未知扩展 | 完整回源 |
 | push（receive-pack）、Git LFS 端点 | 完整回源，不缓存 |
 
@@ -119,7 +119,7 @@ go test -race ./...
 go vet ./...
 ```
 
-59 个文件中的 309 个测试函数和 1 个 fuzz 入口；CI 在 Linux 和 macOS 上用
+59 个文件中的 310 个测试函数和 1 个 fuzz 入口；CI 在 Linux 和 macOS 上用
 标准 Git 客户端驱动带认证的 `git http-backend` 运行 `go test -race`
 （[docs/testing.md](docs/testing.md)）。
 
