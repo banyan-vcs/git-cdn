@@ -99,7 +99,12 @@ func watchGrowth(ctx context.Context, limit func() int64, measure func() (int64,
 	return err
 }
 
-func (l *Lease) publish(ctx context.Context, stage string, roots []string, exists bool) error {
+// publish installs what hydration fetched in stage beside the existing
+// objects, or the whole staging repository when the scope is new, names
+// the roots, and checks the result: with the refs a full walk verified
+// before the fetch, the check covers what the roots add to them, as the
+// check in staging did. The caller holds the scope's exclusive gate.
+func (l *Lease) publish(ctx context.Context, stage string, roots []string, exists bool, verified []string) error {
 	ctx = l.scope(ctx)
 	if !exists {
 		size, err := directorySize(stage)
@@ -170,7 +175,7 @@ func (l *Lease) publish(ctx context.Context, stage string, roots []string, exist
 	if err := l.store.Git.Run(ctx, l.Dir, strings.NewReader(updates.String()), io.Discard, nil, "update-ref", "--stdin"); err != nil {
 		return err
 	}
-	if !l.complete(ctx, roots, false) {
+	if err := l.walk(ctx, l.Dir, roots, verified); err != nil {
 		return fmt.Errorf("published roots have incomplete dependencies")
 	}
 	return nil

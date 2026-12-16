@@ -143,11 +143,13 @@ func (c *flightCache) waitOrLead(key string) (<-chan struct{}, func()) {
 
 // tagRoots expands the root set with the snapshot tags whose targets descend
 // from wants — the tags an include-tag response can carry, because
-// upload-pack sends a tag only when its target is in the pack. One batched
-// decision covers every tag in the snapshot, so the count follows the
-// repository and not a local budget: a repository with thousands of tags
-// keeps fetching from the cache.
-func tagRoots(ctx context.Context, lease *cache.Lease, snapshot protocol.Snapshot, wants []string) ([]string, error) {
+// upload-pack sends a tag only when its target is in the pack. A target
+// under the wants has their closures, so only the tag objects themselves
+// are in question: cached names the tags the scope holds whole and missing
+// the ones hydration has to fetch. One batched decision covers every tag in
+// the snapshot, so the count follows the repository and not a local
+// budget: a repository with thousands of tags keeps fetching from the cache.
+func tagRoots(ctx context.Context, lease *cache.Lease, snapshot protocol.Snapshot, wants []string) (cached, missing []string, err error) {
 	var tags []protocol.Ref
 	var targets []string
 	for _, ref := range snapshot.Refs {
@@ -158,19 +160,33 @@ func tagRoots(ctx context.Context, lease *cache.Lease, snapshot protocol.Snapsho
 		targets = append(targets, tagTarget(ref))
 	}
 	if len(tags) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 	within, err := lease.AncestorsWithin(ctx, targets, wants)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	var roots []string
+	var covered []protocol.Ref
 	for _, ref := range tags {
 		if within[tagTarget(ref)] {
-			roots = append(roots, ref.OID)
+			covered = append(covered, ref)
 		}
 	}
-	return roots, nil
+	if len(covered) == 0 {
+		return nil, nil, nil
+	}
+	served, err := lease.TagChains(ctx, covered)
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, ref := range covered {
+		if served[ref.OID] {
+			cached = append(cached, ref.OID)
+		} else {
+			missing = append(missing, ref.OID)
+		}
+	}
+	return cached, missing, nil
 }
 
 func tagTarget(ref protocol.Ref) string {
@@ -426,14 +442,14 @@ func (s *Server) serveShared(ctx context.Context, lease *cache.Lease, scope stri
 		return file, true, false, nil
 	}
 	if fetch.IncludeTag {
-		tags, err := tagRoots(ctx, lease, snapshot, fetch.Wants)
+		cached, missing, err := tagRoots(ctx, lease, snapshot, fetch.Wants)
 		if err != nil {
 			return nil, false, false, nil
 		}
-		roots = unique(append(roots, tags...))
-		if !lease.Complete(ctx, roots) {
+		if len(missing) > 0 {
 			return nil, false, false, nil
 		}
+		roots = unique(append(roots, cached...))
 	}
 	if key != nil {
 		// Shared readers never block each other, so identical cacheable
@@ -630,24 +646,29 @@ func (s *Server) prepareObjects(ctx context.Context, identity, site string, fetc
 	}
 	if fetch.IncludeTag {
 		phase = "tags"
-		tags, err := tagRoots(ctx, lease, snapshot, fetch.Wants)
+		cached, missing, err := tagRoots(ctx, lease, snapshot, fetch.Wants)
 		if err != nil {
 			return nil, "", false, err
 		}
-		roots = unique(append(roots, tags...))
-		fetchCtx, fetchCancel := context.WithTimeout(ctx, s.tune.Load().FetchTimeout)
-		tagHit, err := ensure(fetchCtx, lease, roots)
-		fetchCancel()
-		if err != nil {
-			return nil, "", false, err
-		}
-		if !tagHit {
-			s.hydrated.Add(1)
-			hit = false
-		}
-		if fetch.FullFetch() && !tagHit {
-			if err := lease.SyncRefs(ctx, snapshot); err != nil {
+		roots = unique(append(roots, cached...))
+		if len(missing) > 0 {
+			// Only the tag objects are fetched: their targets descend from
+			// the wants, whose closures the hydration above completed.
+			fetchCtx, fetchCancel := context.WithTimeout(ctx, s.tune.Load().FetchTimeout)
+			tagHit, err := ensure(fetchCtx, lease, missing)
+			fetchCancel()
+			if err != nil {
 				return nil, "", false, err
+			}
+			if !tagHit {
+				s.hydrated.Add(1)
+				hit = false
+			}
+			roots = unique(append(roots, missing...))
+			if fetch.FullFetch() && !tagHit {
+				if err := lease.SyncRefs(ctx, snapshot); err != nil {
+					return nil, "", false, err
+				}
 			}
 		}
 	}
