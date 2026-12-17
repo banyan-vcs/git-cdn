@@ -94,7 +94,7 @@ site prefix in multi-site mode.
 | `max_requests_per_second` | 256 | Instance-wide rate, with an initial burst of the same size; requests over it queue for up to five seconds, four bursts at most |
 | `max_temp_response_bytes` | 4 GiB | Total bytes in unfinished local responses, released after file deletion |
 | `max_pack_cache_bytes` | 1 GiB | Per-repository budget for verbatim response-pack reuse; `0` applies the default, a negative value disables it |
-| `write_idle_timeout` | 30s | Deadline for each write/flush and for each read of a request body; progressing transfers refresh it |
+| `write_idle_timeout` | 30s | Deadline for each write/flush — each 64 KiB slice of a stored pack that the connection sends itself included — and for each read of a request body; progressing transfers refresh it |
 | `request_timeout` | 10m | Total Git request deadline over HTTP, including input, origin access and transfer. Over SSH it is the time without traffic or local work |
 | `fetch_timeout` | 2m | Deadline for each hydration operation; a hydration that fails or runs out of time backs the repository off before the next attempt |
 | `git_timeout` | 5m | Total local deadline, including queueing, validation, hydration, and packing |
@@ -389,7 +389,7 @@ names a repository.
 | `gitcdn_temp_response_bytes`, `gitcdn_temp_response_max_bytes` | Bytes in unfinished local responses, and the `max_temp_response_bytes` budget they draw on |
 | `gitcdn_pack_cache_bytes` | Bytes held by reusable response packs, part of the cache bytes |
 | `gitcdn_pack_cache_hits_total`, `gitcdn_pack_cache_stores_total` | Responses served from a stored pack, and packs stored for reuse |
-| `gitcdn_response_fanout_subscribers_total`, `gitcdn_response_fanout_detached_total` | Responses served from one shared read of a stored pack, and readers that fell behind it and read the file themselves |
+| `gitcdn_response_fanout_subscribers_total`, `gitcdn_response_fanout_detached_total` | Responses served from one shared read of a stored pack, and readers that fell behind it and read the file themselves; counted over TLS and SSH, where the connection cannot send the stored file itself |
 | `gitcdn_generation_flight_waits_total` | Requests that waited for an identical pack another request was generating |
 | `gitcdn_auth_probe_cache_hits_total`, `gitcdn_auth_probes_merged_total` | Authorization probes answered from the lifetime cache, and probes that joined one already in flight |
 | `gitcdn_git_memory_kills_total` | Git processes the kernel killed for the memory limit of their control group; stays at zero without control groups |
