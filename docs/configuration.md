@@ -154,7 +154,7 @@ project's scaling notes.
 
 ## Request limits
 
-Each v2 command is classified for at most 4096 pkt-lines without
+Each v2 command is classified for at most 65536 pkt-lines without
 materializing a packet array. A longer command is forwarded upstream
 unparsed instead of being rejected: a default `git clone` sends one want per
 advertised ref, and repositories with more refs than that still clone, only

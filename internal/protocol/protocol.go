@@ -11,7 +11,7 @@ import (
 
 const (
 	MaxPacketSize     = 65520
-	MaxCommandPackets = 4096
+	MaxCommandPackets = 65536
 )
 
 type Packet struct {
