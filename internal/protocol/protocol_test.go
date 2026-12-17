@@ -177,7 +177,7 @@ func TestFetchPacketAndObjectCountsAreBounded(t *testing.T) {
 	for _, test := range []struct {
 		field string
 		count int
-	}{{"want " + strings.Repeat("a", 40), 5000}, {"have " + strings.Repeat("a", 40), 5000}} {
+	}{{"want " + strings.Repeat("a", 40), MaxCommandPackets}, {"have " + strings.Repeat("a", 40), MaxCommandPackets}} {
 		lines := make([]string, test.count)
 		for i := range lines {
 			lines[i] = test.field
@@ -191,8 +191,8 @@ func TestFetchPacketAndObjectCountsAreBounded(t *testing.T) {
 		field string
 		count int
 	}{
-		{"want " + strings.Repeat("a", 40), 4000},
-		{"have " + strings.Repeat("a", 40), 4000},
+		{"want " + strings.Repeat("a", 40), MaxCommandPackets - 4},
+		{"have " + strings.Repeat("a", 40), MaxCommandPackets - 4},
 	} {
 		lines := make([]string, test.count)
 		for i := range lines {
