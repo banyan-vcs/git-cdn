@@ -456,11 +456,13 @@ func measureScope(path string) (scopeMeasure, error) {
 		}
 		if filepath.Dir(p) == packCache {
 			// Response-pack bytes are counted through the index, not here.
-			if filepath.Ext(p) != ".staging" {
+			// A published file is named by its entry under either name:
+			// in place, or under the staging suffix until its flush.
+			if hexed, size, _ := packFileName(filepath.Base(p)); hexed != "" {
 				if m.packFiles == nil {
 					m.packFiles = make(map[string]struct{})
 				}
-				m.packFiles[filepath.Base(p)] = struct{}{}
+				m.packFiles[hexed+"-"+strconv.FormatInt(size, 10)] = struct{}{}
 			}
 			return nil
 		}
@@ -559,10 +561,14 @@ const accessFlushInterval = 30 * time.Second
 type packEntry struct {
 	size     int64
 	accessed time.Time
+	// pending is set while the entry serves under the staging suffix,
+	// waiting for the flush that makes its data durable.
+	pending bool
 }
 
 // scanPackIndex rebuilds the response-pack index from published entry
-// names (<key hex>-<size>). Staging leftovers were swept before this runs.
+// names (<key hex>-<size>). Staging leftovers were swept before this runs,
+// and none is listed: a file still under that suffix was never flushed.
 func scanPackIndex(dir string) map[string]*packEntry {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -570,26 +576,18 @@ func scanPackIndex(dir string) map[string]*packEntry {
 	}
 	var index map[string]*packEntry
 	for _, entry := range entries {
-		name := entry.Name()
-		if entry.IsDir() || filepath.Ext(name) == ".staging" {
+		hexed, size, pending := packFileName(entry.Name())
+		if entry.IsDir() || hexed == "" || pending {
 			continue
-		}
-		dash := strings.LastIndexByte(name, '-')
-		if dash <= 0 {
-			continue
-		}
-		size, err := strconv.ParseInt(name[dash+1:], 10, 64)
-		if err != nil || size <= 0 {
-			continue
-		}
-		if index == nil {
-			index = make(map[string]*packEntry)
 		}
 		published := time.Time{}
 		if info, err := entry.Info(); err == nil {
 			published = info.ModTime()
 		}
-		index[name[:dash]] = &packEntry{size: size, accessed: published}
+		if index == nil {
+			index = make(map[string]*packEntry)
+		}
+		index[hexed] = &packEntry{size: size, accessed: published}
 	}
 	return index
 }

@@ -21,6 +21,7 @@ The command writes structured JSON to stderr. INFO is the default; use `--log-le
 | `response pack stream selected` / `response broadcast backpressure` | DEBUG | cache_key, stream_mode (broadcast/file; file with reason zero_copy where the connection sends the stored file itself), response_bytes or subscriber_queue_full reason |
 | `cache refs reconciled` | INFO when changed, otherwise DEBUG | cache_key, ref_count, roots_retired, changed, duration_ms; operation=reconcile for background work |
 | `response pack cache entry invalidated` / `response pack cache pruned` | WARN / INFO | cache_key, size_mismatch and expected/actual bytes, or entries_evicted/evicted_bytes and remaining budget |
+| `response pack flush failed` | WARN | cache_key, safe error fields; the entry keeps serving, and the next start sweeps it |
 | `cache maintenance completed` | INFO, DEBUG when unchanged | cache_key, operation (repack/gc), changed, duration_ms |
 | `commit-graph generation skipped` | WARN | cache_key, safe error fields; the collection itself still succeeds |
 | `SSH connection refused by authentication throttle` | WARN | remote_ip |
