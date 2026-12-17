@@ -358,10 +358,8 @@ func TestNoCredentialsInPersistentCache(t *testing.T) {
 	s, h := newCDN(t, f, nil)
 	responseBody(t, postFetch(t, h.URL, "/gitlab/Group/Repo.git/git-upload-pack", fetchBody(f.tip), testAuthorization, nil))
 	decoded, _ := base64.StdEncoding.DecodeString(strings.TrimPrefix(testAuthorization, "Basic "))
-	err := filepath.WalkDir(s.store.Root, func(path string, e os.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
+	awaitPublishedPacks(t, s.store.Root)
+	err := walkStore(s.store.Root, func(path string, e os.DirEntry) error {
 		if e.IsDir() {
 			return nil
 		}

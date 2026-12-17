@@ -39,13 +39,17 @@ type Store struct {
 	hydrationBackoffs Backoffs
 	// siteRequests counts the fetches served per site since the process
 	// started; the scopes themselves are counted through their entries.
-	siteRequests  map[string]int64
-	outbound      Outbound
-	repack        RepackOptions
-	repackQueue   chan string
-	maintenance   context.Context
-	cancel        context.CancelFunc
-	workers       sync.WaitGroup
+	siteRequests map[string]int64
+	outbound     Outbound
+	repack       RepackOptions
+	repackQueue  chan string
+	maintenance  context.Context
+	cancel       context.CancelFunc
+	workers      sync.WaitGroup
+	// flushQueue carries published response packs to the flush that makes
+	// their data durable; flushDone is closed once that worker has exited.
+	flushQueue    chan *packFlush
+	flushDone     chan struct{}
 	closeOnce     sync.Once
 	closeErr      error
 	closed        bool
@@ -123,6 +127,9 @@ func Open(root string, git *nativegit.Runner, maxBytes int64, options ...RepackO
 	s.scheduleTrashClean()
 	git.Logger().Info("cache store opened", "cache_bytes", s.usedBytes, "max_cache_bytes", s.maxBytes.Load(), "repository_count", len(s.entries),
 		"eviction_count", s.evictions, "evicted_bytes", s.evictedBytes)
+	s.flushQueue = make(chan *packFlush, packFlushQueue)
+	s.flushDone = make(chan struct{})
+	go s.flushPacks()
 	if git != nil {
 		s.maintenance, s.cancel = context.WithCancel(context.Background())
 		s.repackQueue = make(chan string, 64)
@@ -149,6 +156,12 @@ func (s *Store) Close() error {
 		// goroutine: their git children are killed by the cancel above and
 		// waited for, so no writes land in the cache directory afterwards.
 		s.workers.Wait()
+		// Published response packs still waiting for their flush are made
+		// durable before the directory lock goes: a clean shutdown keeps them.
+		if s.flushQueue != nil {
+			close(s.flushQueue)
+			<-s.flushDone
+		}
 		// Persist suppressed recency stamps so a clean shutdown leaves the
 		// true last-touch ordering for the next start.
 		type stamp struct {

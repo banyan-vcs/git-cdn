@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -13,9 +14,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -235,6 +238,68 @@ func responseBody(t *testing.T, r *http.Response) []byte {
 	r.Body.Close()
 	require.EqualValues(t, 200, r.StatusCode, "status %d: %s", r.StatusCode, body)
 	return body
+}
+
+// walkStore walks the store of a running node for a test's inspection. The
+// node moves its own files, so one listed a moment ago can be gone by the
+// time the walk opens it; that one is skipped. On Windows a file being
+// renamed refuses concurrent opens for an instant, and the open is repeated
+// then. The refusal is error 32, which the syscall package names on Windows
+// only.
+func walkStore(root string, visit func(path string, entry os.DirEntry) error) error {
+	return filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
+		if err == nil {
+			err = retryWhileRenamed(func() error { return visit(path, entry) })
+		}
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	})
+}
+
+func retryWhileRenamed(what func() error) error {
+	for attempt := 0; ; attempt++ {
+		err := what()
+		if err == nil || attempt == 20 || !(runtime.GOOS == "windows" && errors.Is(err, syscall.Errno(32))) {
+			return err
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// awaitPublishedPacks waits for the flush that publishes the response packs
+// stored so far. Until it ran an entry lives under the staging suffix, and
+// a walk begun right after a request meets its rename.
+func awaitPublishedPacks(t *testing.T, root string) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		pending := false
+		_ = walkStore(root, func(_ string, entry os.DirEntry) error {
+			pending = pending || strings.HasSuffix(entry.Name(), ".staging")
+			return nil
+		})
+		return !pending
+	}, 10*time.Second, 5*time.Millisecond)
+}
+
+func TestRetryWhileRenamed(t *testing.T) {
+	calls := 0
+	require.NoError(t, retryWhileRenamed(func() error { calls++; return nil }))
+	require.Equal(t, 1, calls)
+	calls = 0
+	unrelated := errors.New("disk on fire")
+	require.ErrorIs(t, retryWhileRenamed(func() error { calls++; return unrelated }), unrelated)
+	require.Equal(t, 1, calls, "an unrelated error was retried")
+	// Elsewhere 32 is another errno and is not retried either.
+	want := 1
+	if runtime.GOOS == "windows" {
+		want = 21
+	}
+	calls = 0
+	refused := fmt.Errorf("open pack: %w", syscall.Errno(32))
+	require.ErrorIs(t, retryWhileRenamed(func() error { calls++; return refused }), refused)
+	require.Equal(t, want, calls)
 }
 
 func newYAMLCDN(t *testing.T, body string) (*Server, *httptest.Server) {

@@ -78,8 +78,15 @@ buffers come from a pooled free list (drained by the collector under memory
 pressure) and whose slow consumers fall back to their own file reads. The
 broadcast's block pool follows the configured request and SSH concurrency,
 so raising those limits does not leave a fast stream waiting on a slow
-reader's slots. Startup also sweeps staging leftovers of interrupted
-publications under the directory lock. See
+reader's slots. A stored entry serves at once, but under the staging suffix
+until a background flush has synced its data and renamed it into place: the
+node writes these files from the page cache, and after a crash a directory
+entry committed ahead of its bytes would otherwise leave a file with its
+full size and none of its content, which the size check cannot tell. A
+flush that fails leaves the entry serving. Startup sweeps every staging
+file under the directory lock — the leftovers of interrupted publications
+and the entries the previous process had not flushed — and a clean shutdown
+flushes what is still waiting. See
 [Configuration](configuration.md#response-pack-cache).
 
 ## Temporary storage
