@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -29,6 +30,15 @@ import (
 // the index sizes are added instead. Storing, pruning, invalidating and
 // losing a file then each adjust the budget exactly once, whichever order
 // they happen in.
+//
+// An entry serves before its data is durable. The node wrote it from the
+// page cache, and after a crash the directory entry can be on the disk
+// while its bytes are not: on ext4 the file then keeps its full size and
+// reads as zeros, which the size check on lookup cannot tell. So the entry
+// is published under the staging suffix, and a background flush syncs it
+// and renames it into place. A crash before that loses the entry and never
+// data: at startup every staging file is an orphan. Git syncs the object
+// packs it writes itself; only these files needed the arrangement.
 
 func (s *Store) packDir(scope string) string {
 	return filepath.Join(s.Root, "repos", scope, "packcache")
@@ -44,13 +54,39 @@ func packName(key []byte, size int64) string {
 	return fmt.Sprintf("%x-%d", key, size)
 }
 
+// stagingSuffix marks what the next start must not trust: a link whose
+// publication did not finish, and an entry published in this process whose
+// data has not reached the disk yet.
+const stagingSuffix = ".staging"
+
+// packFileName classifies a file of a response-pack directory by its name.
+// hexed and size name the index entry a published file answers to, and are
+// empty and zero for a link still being published; pending is set while a
+// published file is still under the staging suffix.
+func packFileName(name string) (hexed string, size int64, pending bool) {
+	if strings.HasSuffix(name, stagingSuffix) {
+		name, pending = strings.TrimSuffix(name, stagingSuffix), true
+	}
+	// The key is hex, so the first dash starts the size.
+	hexed, digits, ok := strings.Cut(name, "-")
+	if !ok || !digest(hexed) {
+		return "", 0, false
+	}
+	size, err := strconv.ParseInt(digits, 10, 64)
+	if err != nil || size <= 0 {
+		return "", 0, false
+	}
+	return hexed, size, pending
+}
+
 // LookupPack opens the stored response for key in the named scope. A nil
 // file with a nil error means the key is absent; the caller streams the
 // file and closes it. No repository lease is required: racing eviction is
 // safe because callers pin the scope, and an opened file streams even
 // after its directory disappears. The in-memory index turns the hot path
-// into one Stat; a mismatch (truncation, tampering, external removal)
-// drops the index entry and the file so the next request regenerates.
+// into one open, of the file whose name already carries its size; a
+// mismatch (truncation, tampering, external removal) drops the index entry
+// and the file so the next request regenerates.
 func (s *Store) LookupPack(scope string, key []byte) (*os.File, error) {
 	if s.PackCacheBytes() <= 0 || len(key) != 32 || !validKey(scope) {
 		return nil, nil
@@ -62,47 +98,78 @@ func (s *Store) LookupPack(scope string, key []byte) (*os.File, error) {
 		s.mu.Unlock()
 		return nil, nil
 	}
-	p := e.packs[hexed]
-	if p != nil {
+	// The entry's shape is taken under the lock: a flush or a newer
+	// generation may replace it while this lookup is on the disk.
+	var found *packEntry
+	if p := e.packs[hexed]; p != nil {
 		// Recency is in-memory only: it orders pruning inside this process.
 		p.accessed = time.Now()
+		found = &packEntry{size: p.size, accessed: p.accessed, pending: p.pending}
 	}
 	s.mu.Unlock()
-	if p == nil {
+	if found == nil {
 		return nil, nil
 	}
+	published := packName(key, found.size)
+	// An entry published moments ago serves from the staging name until its
+	// flush renames it, which may fall between the index and the disk: the
+	// name its index entry named is tried first and the other one second.
+	names := []string{published, published + stagingSuffix}
+	if found.pending {
+		names[0], names[1] = names[1], names[0]
+	}
 	dir := s.packDir(scope)
-	path := filepath.Join(dir, packName(key, p.size))
-	info, err := os.Stat(path)
-	if err != nil {
-		if os.IsNotExist(err) {
-			s.forgetPack(scope, hexed)
+	// Both names are tried whatever the first attempt returned. Missing is
+	// only certain when neither was there: anything else may be the flush's
+	// rename under way, and the entry then keeps its place in the index.
+	var file *os.File
+	missing := true
+	var failure error
+	for _, name := range names {
+		var err error
+		if file, err = openForServe(filepath.Join(dir, name)); err == nil {
+			break
+		}
+		missing = missing && os.IsNotExist(err)
+		if !os.IsNotExist(err) {
+			failure = err
+		}
+	}
+	if file == nil {
+		if missing {
+			s.forgetPack(scope, hexed, found.size)
 			s.Git.Logger().Debug("response pack cache entry missing", "cache_key", scope)
 		} else {
-			logging.Failure(context.Background(), s.Git.Logger(), "response pack cache lookup failed", err, slog.String("cache_key", scope))
+			logging.Failure(context.Background(), s.Git.Logger(), "response pack cache lookup failed", failure, slog.String("cache_key", scope))
 		}
 		return nil, nil
 	}
-	if info.Size() != p.size {
-		s.Git.Logger().Warn("response pack cache entry invalidated", "cache_key", scope, "reason", "size_mismatch", "expected_bytes", p.size, "actual_bytes", info.Size())
-		_ = os.Remove(path)
-		s.forgetPack(scope, hexed)
+	// The size is the open file's: that is the one that streams.
+	info, err := file.Stat()
+	if err != nil {
+		file.Close()
+		logging.Failure(context.Background(), s.Git.Logger(), "response pack cache lookup failed", err, slog.String("cache_key", scope))
 		return nil, nil
 	}
-	file, err := os.Open(path)
-	if err != nil {
-		logging.Failure(context.Background(), s.Git.Logger(), "response pack cache lookup failed", err, slog.String("cache_key", scope))
+	if info.Size() != found.size {
+		s.Git.Logger().Warn("response pack cache entry invalidated", "cache_key", scope, "reason", "size_mismatch", "expected_bytes", found.size, "actual_bytes", info.Size())
+		path := file.Name()
+		file.Close()
+		_ = os.Remove(path)
+		s.forgetPack(scope, hexed, found.size)
 		return nil, nil
 	}
 	return file, nil
 }
 
-// forgetPack drops an index entry whose file no longer matches and returns
-// its bytes to the budget. Caller has released mu; the map write re-acquires it.
-func (s *Store) forgetPack(scope, hexed string) {
+// forgetPack drops the index entry of size bytes and returns its bytes to
+// the budget. Only the entry the caller saw goes: a generation published
+// since replaced it and keeps its own account. Caller has released mu; the
+// map write re-acquires it.
+func (s *Store) forgetPack(scope, hexed string, size int64) {
 	s.mu.Lock()
 	if e := s.entries[scope]; e != nil && e.packs != nil {
-		if p := e.packs[hexed]; p != nil {
+		if p := e.packs[hexed]; p != nil && p.size == size {
 			delete(e.packs, hexed)
 			e.size -= p.size
 			s.usedBytes -= p.size
@@ -111,26 +178,46 @@ func (s *Store) forgetPack(scope, hexed string) {
 	s.mu.Unlock()
 }
 
+// chargePack enters a published entry into the index, replacing the entry
+// of an earlier generation of the same key, and moves the budgets by the
+// difference. Caller holds Store.mu.
+func (s *Store) chargePack(e *entry, hexed string, size int64, pending bool, accessed time.Time) {
+	if e.packs == nil {
+		e.packs = make(map[string]*packEntry)
+	}
+	previous := int64(0)
+	if old := e.packs[hexed]; old != nil {
+		previous = old.size
+	}
+	e.packs[hexed] = &packEntry{size: size, accessed: accessed, pending: pending}
+	e.size += size - previous
+	s.usedBytes += size - previous
+}
+
 // LookupPack opens a stored response for key under the lease's scope.
 func (l *Lease) LookupPack(key []byte) (*os.File, error) {
 	return l.store.LookupPack(l.entry.key, key)
 }
 
-// sweepStaging removes response-pack staging leftovers from interrupted
-// publications. The directory lock excludes live requests at startup, so
-// any staging file present is an orphan; published entries never carry the
-// staging suffix.
+// sweepStaging removes what a previous process left under the staging
+// suffix: the link of a publication that did not finish, and an entry it
+// was serving but had not flushed. Neither is safe to trust, and the
+// directory lock excludes live requests at startup.
 func sweepStaging(dir string) {
 	files, err := os.ReadDir(dir)
 	if err != nil {
 		return
 	}
 	for _, file := range files {
-		if !file.IsDir() && strings.HasSuffix(file.Name(), ".staging") {
+		if !file.IsDir() && strings.HasSuffix(file.Name(), stagingSuffix) {
 			_ = os.Remove(filepath.Join(dir, file.Name()))
 		}
 	}
 }
+
+// holdPackFlush is a test seam that pauses the flush worker before a job,
+// so tests can observe an entry that serves but is not durable yet.
+var holdPackFlush func()
 
 // StorePack publishes the spooled response at source under key and prunes
 // the repository's response-pack budget. It reports whether a new entry
@@ -140,6 +227,9 @@ func sweepStaging(dir string) {
 // enter the scope size and the store budget here, whichever lease stored
 // them: a reader lease never rescans its scope, so without this the budget
 // would miss every entry stored on the shared path.
+//
+// The entry is indexed at once and serves; the flush that makes its data
+// durable follows in the background.
 func (l *Lease) StorePack(key []byte, source string) (bool, error) {
 	l.entry.packMu.Lock()
 	defer l.entry.packMu.Unlock()
@@ -151,7 +241,8 @@ func (l *Lease) StorePack(key []byte, source string) (bool, error) {
 	if err := ensureDirectory(dir); err != nil {
 		return false, err
 	}
-	staging := filepath.Join(dir, fmt.Sprintf("%x", key)) + ".staging"
+	hexed := fmt.Sprintf("%x", key)
+	staging := filepath.Join(dir, hexed) + stagingSuffix
 	_ = os.Remove(staging)
 	if err := linkOrCopy(source, staging); err != nil {
 		return false, err
@@ -167,16 +258,20 @@ func (l *Lease) StorePack(key []byte, source string) (bool, error) {
 	target := filepath.Join(dir, packName(key, info.Size()))
 	if _, err := os.Lstat(target); err == nil {
 		_ = os.Remove(staging)
+		now := time.Now()
+		l.store.mu.Lock()
+		// Already published. The index may have lost sight of it while
+		// another lookup was on the disk; charge it again rather than
+		// regenerate the response for every request.
+		l.store.chargePack(l.entry, hexed, info.Size(), false, now)
+		l.store.mu.Unlock()
 		return false, nil
 	}
-	if err := os.Rename(staging, target); err != nil {
-		_ = os.Remove(staging)
-		return false, err
-	}
-	hexed := fmt.Sprintf("%x", key)
-	// Drop a stale entry from an earlier generation with the same key and
-	// a different size, so the index and the directory keep exactly one
-	// file per response key.
+	// Drop a stale entry from an earlier generation with the same key and a
+	// different size, so the index and the directory keep exactly one file
+	// per response key. A generation of the same size still waiting for its
+	// flush goes too: this one replaces it, under the name it used.
+	pending := target + stagingSuffix
 	if published, err := os.ReadDir(dir); err == nil {
 		prefix := hexed + "-"
 		for _, stale := range published {
@@ -186,20 +281,13 @@ func (l *Lease) StorePack(key []byte, source string) (bool, error) {
 			}
 		}
 	}
+	if err := os.Rename(staging, pending); err != nil {
+		_ = os.Remove(staging)
+		return false, err
+	}
 	now := time.Now()
 	l.store.mu.Lock()
-	if l.entry.packs == nil {
-		l.entry.packs = make(map[string]*packEntry)
-	}
-	// The index entry being replaced accounts for the stale generation's
-	// bytes; the new entry is charged in its place.
-	var previous int64
-	if old := l.entry.packs[hexed]; old != nil {
-		previous = old.size
-	}
-	l.entry.packs[hexed] = &packEntry{size: info.Size(), accessed: now}
-	l.entry.size += info.Size() - previous
-	l.store.usedBytes += info.Size() - previous
+	l.store.chargePack(l.entry, hexed, info.Size(), true, now)
 	l.store.mu.Unlock()
 	l.prunePacks(dir, limit)
 	// Like a writer's release, a stored entry may push the store over its
@@ -208,6 +296,7 @@ func (l *Lease) StorePack(key []byte, source string) (bool, error) {
 	_ = l.store.makeRoomLocked(0)
 	l.store.mu.Unlock()
 	l.store.scheduleTrashClean()
+	l.store.queuePackFlush(&packFlush{store: l.store, scope: l.entry.key, hexed: hexed, size: info.Size(), pending: pending, target: target})
 	return true, nil
 }
 
@@ -235,7 +324,11 @@ func (l *Lease) prunePacks(dir string, limit int64) {
 		if entry.IsDir() {
 			continue
 		}
-		if filepath.Ext(entry.Name()) == ".staging" {
+		p := packed{path: path}
+		hexed, _, _ := packFileName(entry.Name())
+		if hexed != "" {
+			p.hexed = hexed
+		} else if strings.HasSuffix(entry.Name(), stagingSuffix) {
 			staging = append(staging, path)
 			continue
 		}
@@ -243,10 +336,7 @@ func (l *Lease) prunePacks(dir string, limit int64) {
 		if err != nil {
 			continue
 		}
-		p := packed{path: path, size: info.Size(), accessed: info.ModTime()}
-		if dash := strings.LastIndexByte(entry.Name(), '-'); dash > 0 {
-			p.hexed = entry.Name()[:dash]
-		}
+		p.size, p.accessed = info.Size(), info.ModTime()
 		packs = append(packs, p)
 		total += info.Size()
 	}
@@ -320,4 +410,131 @@ func linkOrCopy(source, target string) error {
 		err = closeErr
 	}
 	return err
+}
+
+// packFlush is one published entry waiting for the flush that makes its
+// data durable. One without a file flushes nothing: it only reports, when
+// its turn comes, that every entry queued before it is done.
+type packFlush struct {
+	store *Store
+	scope string
+	hexed string
+	size  int64
+	// pending is the entry's file under the staging suffix, target its
+	// published name.
+	pending, target string
+	// done is closed when the job ends.
+	done chan struct{}
+}
+
+// flush makes a published entry durable: the file is synced where it
+// serves, then renamed into its published name. Only the file this job
+// synced is renamed — a generation published since took the name and has a
+// flush of its own — and an entry that left the index meanwhile, by
+// pruning or eviction, is left alone.
+func (j *packFlush) flush() {
+	if j.done != nil {
+		defer close(j.done)
+	}
+	s := j.store
+	if j.pending == "" {
+		return
+	}
+	synced, err := flushPackFile(j.pending)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			logging.Failure(context.Background(), s.Git.Logger(), "response pack flush failed", err, slog.String("cache_key", j.scope))
+		}
+		return
+	}
+	s.mu.Lock()
+	e := s.entries[j.scope]
+	s.mu.Unlock()
+	if e == nil {
+		return
+	}
+	renamed := false
+	e.packMu.Lock()
+	if info, err := os.Lstat(j.pending); err == nil && os.SameFile(synced, info) {
+		if err := os.Rename(j.pending, j.target); err == nil {
+			renamed = true
+			syncDirectory(filepath.Dir(j.target))
+		} else if !os.IsNotExist(err) {
+			logging.Failure(context.Background(), s.Git.Logger(), "response pack flush failed", err, slog.String("cache_key", j.scope))
+		}
+	}
+	e.packMu.Unlock()
+	if !renamed {
+		return
+	}
+	s.mu.Lock()
+	if s.entries[j.scope] == e {
+		if p := e.packs[j.hexed]; p != nil && p.size == j.size {
+			p.pending = false
+		}
+	}
+	s.mu.Unlock()
+}
+
+// flushPackFile is how the flush worker syncs an entry. Tests replace it to
+// make a flush fail.
+var flushPackFile = syncFile
+
+// syncFile flushes a file's data to the disk and reports what the file is
+// on the disk, so a later rename can tell it from one published under the
+// same name since.
+func syncFile(path string) (os.FileInfo, error) {
+	file, err := openForFlush(path)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return nil, err
+	}
+	return info, file.Sync()
+}
+
+// syncDirectory makes a rename under dir durable. Where the system cannot
+// sync a directory the rename still happened; a crash can only undo it,
+// which costs the entry.
+func syncDirectory(dir string) {
+	if file, err := os.Open(dir); err == nil {
+		_ = file.Sync()
+		file.Close()
+	}
+}
+
+// packFlushQueue bounds the entries waiting for their flush. Past it an
+// entry stays published and not durable until the worker catches up.
+const packFlushQueue = 256
+
+// queuePackFlush hands a published entry to the flush worker. A full queue
+// leaves it published and not durable: it serves, and the next start
+// sweeps it.
+func (s *Store) queuePackFlush(job *packFlush) {
+	s.mu.Lock()
+	closed := s.closed
+	s.mu.Unlock()
+	if closed {
+		return
+	}
+	select {
+	case s.flushQueue <- job:
+	default:
+	}
+}
+
+// flushPacks is the worker behind queuePackFlush. Close closes the queue
+// and waits for the jobs still in it, so a clean shutdown keeps every entry
+// it published.
+func (s *Store) flushPacks() {
+	defer close(s.flushDone)
+	for job := range s.flushQueue {
+		if hold := holdPackFlush; hold != nil {
+			hold()
+		}
+		job.flush()
+	}
 }

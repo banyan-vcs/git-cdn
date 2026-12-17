@@ -112,9 +112,10 @@ func TestPackCacheRegeneratesTruncatedEntries(t *testing.T) {
 	r1 := postFetch(t, h.URL, "/gitlab/Group/Repo.git/git-upload-pack", body, testAuthorization, nil)
 	responseBody(t, r1)
 	require.EqualValues(t, 1, s.packStores.Load())
-	err := filepath.WalkDir(s.store.Root, func(path string, d os.DirEntry, err error) error {
-		if err != nil || d.IsDir() || !strings.Contains(filepath.ToSlash(path), "/packcache/") {
-			return err
+	awaitPublishedPacks(t, s.store.Root)
+	err := walkStore(s.store.Root, func(path string, d os.DirEntry) error {
+		if d.IsDir() || !strings.Contains(filepath.ToSlash(path), "/packcache/") {
+			return nil
 		}
 		return os.Truncate(path, 16)
 	})
