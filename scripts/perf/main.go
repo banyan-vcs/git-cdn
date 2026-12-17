@@ -3,6 +3,7 @@
 //
 //	origin   a smart-HTTP Git origin: git http-backend run as CGI
 //	shim     a delay and bandwidth shim placed in front of the origin
+//	stat     the CPU and memory accounting of the container it runs in
 //	run      the client driver: generates repositories, runs the scenarios
 //	         with real Git clients and writes results.json
 //	report   a Markdown report from results.json and the node's log
@@ -20,6 +21,7 @@ const usage = `usage: git-cdn-perf <mode> [flags]
 
   origin   serve bare repositories over smart HTTP
   shim     forward to the origin, delaying headers and limiting bandwidth
+  stat     report this container's CPU and memory at /statz
   run      generate repositories and run the scenarios
   report   write a Markdown report from results.json and the node log
   compare  put two runs side by side
@@ -36,6 +38,8 @@ func main() {
 		err = originCommand(os.Args[2:])
 	case "shim":
 		err = shimCommand(os.Args[2:])
+	case "stat":
+		err = statCommand(os.Args[2:])
 	case "run":
 		err = runCommand(os.Args[2:])
 	case "report":

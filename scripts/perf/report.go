@@ -323,7 +323,7 @@ func writeReport(out *strings.Builder, res *results, events []event) {
 		if c.Samples == nil || c.Skipped != "" {
 			continue
 		}
-		shape := strings.SplitN(strings.TrimSuffix(c.Repo, ".git"), "-", 2)[0]
+		shape := shapeOf(c.Repo)
 		k := fmt.Sprintf("%s/%s/%d", shape, c.Name, c.Concurrency)
 		p := pairs[k]
 		if p == nil {
@@ -363,6 +363,25 @@ func writeReport(out *strings.Builder, res *results, events []event) {
 		fmt.Fprintf(out, "| %s | %s | %d | %s | %s | %s | %s | %s | %s | %s |\n", p.shape, p.name, p.conc, ms(o.p50), nodeP50, ratio, ms(o.ttfb50), ms(n.ttfb50), ms(o.p90), ms(n.p90))
 	}
 	out.WriteString("\n")
+
+	// Throughput: one repetition at a time, with the CPU each container spent.
+	var accounted []*caseResult
+	for _, c := range res.Cases {
+		if _, ok := caseThroughput(c); ok {
+			accounted = append(accounted, c)
+		}
+	}
+	if len(accounted) > 0 {
+		out.WriteString("## Throughput\n\nOne repetition at a time: what the clients received together and how long that took, then the CPU time each container spent per GiB of it. The figures are whole containers, the origin's upload-pack processes and the node's Git included; the node's is split into user code and kernel. Wall is the repetition's median. Node RSS is the node process's resident set when a repetition ended, at its largest.\n\n")
+		out.WriteString("| Repository | Case | End | c | MiB | Wall | MiB/s | Node ms/GiB | user | kernel | Origin ms/GiB | Driver ms/GiB | Node RSS MiB |\n| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n")
+		for _, c := range accounted {
+			t, _ := caseThroughput(c)
+			fmt.Fprintf(out, "| %s | %s | %s | %d | %.1f | %s | %.0f | %.0f | %.0f | %.0f | %.0f | %.0f | %.0f |\n",
+				shapeOf(c.Repo), c.Name, c.Target, c.Concurrency, t.mib, ms(t.seconds*1000), t.mibs,
+				t.nodePerGib, t.nodeUserPerGib, t.nodeSysPerGib, t.originPerGib, t.driverPerGib, t.nodeRSS)
+		}
+		out.WriteString("\n")
+	}
 
 	// Failures, with what Git said.
 	var failures []string
