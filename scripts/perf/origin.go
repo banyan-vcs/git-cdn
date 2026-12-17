@@ -37,6 +37,9 @@ func originCommand(args []string) error {
 	mux := http.NewServeMux()
 	mux.Handle(o.prefix+"/", o)
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, "ok\n") })
+	// What answering cost this container: its upload-pack processes are
+	// the origin's whole work, so the driver compares it with the node.
+	mux.HandleFunc("/statz", statHandler)
 	fmt.Fprintf(os.Stderr, "perf origin: repositories below %s at %s, listening on %s\n", o.root, o.prefix, *listen)
 	server := &http.Server{Addr: *listen, Handler: mux, ReadHeaderTimeout: time.Minute}
 	return server.ListenAndServe()

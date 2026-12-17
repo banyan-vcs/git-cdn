@@ -51,13 +51,13 @@ services:
 
   node:
     image: git-cdn-perf/toolkit:local
+    # The stat sidecar answers the driver with this container's CPU and
+    # memory; exec keeps the node the main process, whose resident set
+    # run.sh samples.
     command:
-      - git-cdn
-      - serve
-      - --config
-      - /etc/git-cdn/config.yaml
-      - --log-level
-      - DEBUG
+      - sh
+      - -c
+      - git-cdn-perf stat -listen :8099 & exec git-cdn serve --config /etc/git-cdn/config.yaml --log-level DEBUG
     volumes:
       - node-cache:/var/lib/git-cdn
       - type: bind
