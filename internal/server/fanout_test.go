@@ -44,11 +44,13 @@ func bodyDigest(t *testing.T, r *http.Response) string {
 	return hex.EncodeToString(hash.Sum(nil))
 }
 
-// Concurrent identical warm requests stream one broadcast: every response
+// Concurrent identical warm requests over a connection that cannot take
+// the stored file — a TLS listener — stream one broadcast: every response
 // carries the same bytes as the generation that warmed the entry.
 func TestResponseFanoutServesIdenticalBodies(t *testing.T) {
 	f := bigFixture(t, 512<<10)
 	s, h := newCDN(t, f, nil)
+	s.zeroCopy = false // keep the broadcast, as on a TLS listener
 	body := fetchBody(f.tip)
 	reference := bodyDigest(t, postFetch(t, h.URL, "/gitlab/Group/Repo.git/git-upload-pack", body, testAuthorization, nil))
 
@@ -76,7 +78,8 @@ func TestResponseFanoutServesIdenticalBodies(t *testing.T) {
 // matches byte for byte.
 func TestResponseFanoutDetachesSlowReaders(t *testing.T) {
 	f := bigFixture(t, 1536<<10)
-	_, h := newCDN(t, f, nil)
+	s, h := newCDN(t, f, nil)
+	s.zeroCopy = false // keep the broadcast, as on a TLS listener
 	body := fetchBody(f.tip)
 	reference := bodyDigest(t, postFetch(t, h.URL, "/gitlab/Group/Repo.git/git-upload-pack", body, testAuthorization, nil))
 
@@ -112,6 +115,7 @@ func TestResponseFanoutDetachesSlowReaders(t *testing.T) {
 func TestLowMemoryLimitServesConcurrentWorkload(t *testing.T) {
 	f := bigFixture(t, 768<<10)
 	s, h := newCDN(t, f, nil)
+	s.zeroCopy = false // keep the broadcast, as on a TLS listener
 	previous := debug.SetMemoryLimit(32 << 20)
 	defer debug.SetMemoryLimit(previous)
 
@@ -159,4 +163,47 @@ func TestLowMemoryLimitServesConcurrentWorkload(t *testing.T) {
 	// generates locally on the warm scope.
 	require.EqualValues(t, 1, f.fetches.Load(), "workload returned to the origin")
 	require.EqualValues(t, 2+workers, s.local.Load(), "workload was not served locally")
+}
+
+// Concurrent identical warm requests on a plain listener each get the
+// stored file and their connection sends it itself: no broadcast is formed,
+// and every response still carries the bytes of the generation that warmed
+// the entry.
+func TestPlainListenerSendsStoredFilesWithoutBroadcast(t *testing.T) {
+	f := bigFixture(t, 512<<10)
+	_, h := newCDN(t, f, nil)
+	body := fetchBody(f.tip)
+	first := postFetch(t, h.URL, "/gitlab/Group/Repo.git/git-upload-pack", body, testAuthorization, nil)
+	reference := bodyDigest(t, first)
+
+	const readers = 8
+	digests := make([]string, readers)
+	var wg sync.WaitGroup
+	for i := range readers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			r := postFetch(t, h.URL, "/gitlab/Group/Repo.git/git-upload-pack", body, testAuthorization, nil)
+			require.Equal(t, first.ContentLength, r.ContentLength, "stored file served at another length")
+			digests[i] = bodyDigest(t, r)
+		}()
+	}
+	wg.Wait()
+	for i := range readers {
+		require.Equal(t, reference, digests[i], "response %d diverged", i)
+	}
+	require.EqualValues(t, 0, metricValue(t, h, "gitcdn_response_fanout_subscribers_total"), "a plain listener joined a broadcast")
+}
+
+// A stored response shorter than a slice — a small repository, a shallow
+// fetch — arrives whole on a plain listener too.
+func TestPlainListenerSendsSmallStoredResponses(t *testing.T) {
+	f := newFixture(t)
+	_, h := newCDN(t, f, nil)
+	body := fetchBody(f.tip, "deepen 1")
+	reference := bodyDigest(t, postFetch(t, h.URL, "/gitlab/Group/Repo.git/git-upload-pack", body, testAuthorization, nil))
+	require.Less(t, int64(len(reference)), int64(sendStream))
+	for range 3 {
+		require.Equal(t, reference, bodyDigest(t, postFetch(t, h.URL, "/gitlab/Group/Repo.git/git-upload-pack", body, testAuthorization, nil)))
+	}
 }

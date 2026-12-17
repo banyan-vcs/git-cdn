@@ -193,9 +193,12 @@ func (b *responseBudget) setLimit(limit int64) {
 }
 
 type responseFile struct {
-	file    *os.File
-	stream  *fanoutSub // optional: broadcast subscription instead of a private file
-	size    int64      // entry size when stream is set
+	file   *os.File
+	stream *fanoutSub // optional: broadcast subscription instead of a private file
+	// direct is set on a complete stored file the client's connection can
+	// send itself; see send.
+	direct  bool
+	size    int64 // entry size when stream is set
 	budget  *responseBudget
 	limit   int64
 	bytes   int64
@@ -336,6 +339,68 @@ func (w *idleResponseWriter) Write(p []byte) (int, error) {
 		w.writeErr = err
 	}
 	return n, err
+}
+
+// writerOnly strips ReadFrom, so that a copy goes through Write and its
+// deadline and byte count.
+type writerOnly struct {
+	io.Writer
+}
+
+// sendStream is how much of a stored response goes out per call. The write
+// deadline is refreshed before each one, so a call's bytes have to leave
+// for the client within the idle timeout: 64 KiB keeps every client faster
+// than 2 KiB/s on the default 30 seconds.
+const sendStream = 64 << 10
+
+// sliceWriter hands one slice of a stored response to the response writer's
+// own ReadFrom, after bounding the wait as Write does. On a plain listener
+// the connection takes the slice from the file itself — sendfile, through
+// no buffer of this process. A response writer without that path, an
+// HTTP/2 stream, gets the slice copied through Write. It is a type of its
+// own so that only send reaches it: a passthrough body copied to the
+// response writer keeps one deadline per write, as before.
+type sliceWriter struct {
+	output *idleResponseWriter
+}
+
+// Write is what makes sliceWriter an io.Writer for io.Copy; the slices
+// reach the client through ReadFrom.
+func (s sliceWriter) Write(p []byte) (int, error) { return s.output.Write(p) }
+
+func (s sliceWriter) ReadFrom(src io.Reader) (int64, error) {
+	w := s.output
+	if err := w.refreshWriteDeadline(); err != nil {
+		return 0, err
+	}
+	w.status.CompareAndSwap(0, http.StatusOK)
+	reader, ok := w.ResponseWriter.(io.ReaderFrom)
+	if !ok {
+		return io.Copy(writerOnly{w}, src)
+	}
+	n, err := reader.ReadFrom(src)
+	w.bytes.Add(n)
+	if err != nil && err != io.EOF && w.writeErr == nil {
+		w.writeErr = err
+	}
+	return n, err
+}
+
+// send streams the response to the client. A stored file marked direct goes
+// out in slices through the connection's own path; everything else — a
+// broadcast subscription, a file on a TLS listener — is copied as before.
+func (f *responseFile) send(w *idleResponseWriter) (int64, error) {
+	if !f.direct || f.file == nil {
+		return io.Copy(writerOnly{w}, f)
+	}
+	var total int64
+	for {
+		n, err := io.Copy(sliceWriter{w}, io.LimitReader(f.file, sendStream))
+		total += n
+		if err != nil || n < sendStream {
+			return total, err
+		}
+	}
 }
 
 // interrupted reports why a passthrough transfer was aborted after its

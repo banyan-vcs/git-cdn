@@ -81,11 +81,30 @@ func (s *Server) served(scope, site string, snapshot protocol.Snapshot) {
 	s.store.Reconcile(scope, snapshot)
 }
 
-// warmResponse wraps a stored pack entry for streaming. Concurrent
-// identical requests share one read through a response broadcast; a
-// subscriber that cannot keep up detaches and finishes from its own file
-// reads, and joining falls back to a private stream when no broadcast can
-// take the subscription.
+// directKey marks the context of a fetch whose connection answers from the
+// stored file itself: a request on a plain HTTP listener, which sends the
+// file by sendfile. SSH sessions and TLS listeners cannot do that — their
+// identical warm responses keep sharing one read through a broadcast — and
+// nothing marks their contexts.
+type directKey struct{}
+
+// withDirectResponse marks the context of a request answered from the file.
+func withDirectResponse(ctx context.Context) context.Context {
+	return context.WithValue(ctx, directKey{}, true)
+}
+
+func directResponse(ctx context.Context) bool {
+	direct, _ := ctx.Value(directKey{}).(bool)
+	return direct
+}
+
+// warmResponse wraps a stored pack entry for streaming. A request whose
+// connection sends the file itself gets exactly that, and identical
+// concurrent responses read the entry each on their own. For the others —
+// SSH sessions, a TLS listener — concurrent identical requests share one
+// read through a response broadcast; a subscriber that cannot keep up
+// detaches and finishes from its own file reads, and joining falls back to
+// a private stream when no broadcast can take the subscription.
 func (s *Server) warmResponse(ctx context.Context, scope string, key []byte, stored *os.File, unpin func()) *responseFile {
 	fallback := &responseFile{file: stored, budget: s.responses, limit: s.config.MaxResponseBytes, persist: true, unpin: unpin}
 	info, err := stored.Stat()
@@ -93,6 +112,11 @@ func (s *Server) warmResponse(ctx context.Context, scope string, key []byte, sto
 		return fallback
 	}
 	fallback.size = info.Size()
+	if directResponse(ctx) {
+		fallback.direct = true
+		logging.Logger(ctx, s.logger).DebugContext(ctx, "response pack stream selected", "cache_key", scope, "stream_mode", "file", "reason", "zero_copy", "response_bytes", info.Size())
+		return fallback
+	}
 	broadcast := responseKey(scope, key)
 	sub := s.fanouts.join(broadcast, stored.Name(), stored, func() {
 		s.fanoutDetached.Add(1)
