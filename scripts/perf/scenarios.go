@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -61,6 +62,9 @@ type caseResult struct {
 	Samples     []sample           `json:"samples"`
 	Node        map[string]float64 `json:"node,omitempty"`
 	Skipped     string             `json:"skipped,omitempty"`
+	// Iters has one entry per repetition; Samples holds Conc entries for
+	// each, in the same order.
+	Iters []iteration `json:"iters,omitempty"`
 }
 
 type results struct {
@@ -73,6 +77,7 @@ type results struct {
 
 type options struct {
 	sets              []string
+	cases             []string
 	shapes            []string
 	concurrency       []int
 	bigConcurrency    []int
@@ -84,6 +89,8 @@ func runCommand(args []string) error {
 	fs := flag.NewFlagSet("run", flag.ExitOnError)
 	direct := fs.String("direct", "http://origin:80/git", "base URL of the origin as a client addresses it")
 	cdn := fs.String("cdn", "http://node:8080", "base URL of the node")
+	nodeStat := fs.String("node-stat", "http://node:8099/statz", "where the node's container reports its CPU and memory; empty does not ask")
+	originStat := fs.String("origin-stat", "http://origin/statz", "the same for the origin's container")
 	repos := fs.String("repos", "/srv/git", "repository root, shared with the origin")
 	work := fs.String("work", "/work", "directory for client repositories and seeds")
 	out := fs.String("out", "/out", "output directory")
@@ -94,6 +101,7 @@ func runCommand(args []string) error {
 	bigConcurrency := fs.String("big-concurrency", "1,4", "the same for large repositories, where one clone is seconds of client CPU")
 	replayConcurrency := fs.String("replay-concurrency", "16,64,256", "client counts of the sweeps that resend a recorded request instead of running Git")
 	repeats := fs.Int("repeats", 3, "repetitions of each concurrency level")
+	cases := fs.String("cases", "", "only the cases with these names, comma-separated; empty runs every case of the sets")
 	reuse := fs.Bool("reuse", false, "keep repositories that already exist under -repos")
 	notes := map[string]string{}
 	fs.Func("note", "key=value, recorded with the results", func(note string) error {
@@ -119,6 +127,11 @@ func runCommand(args []string) error {
 				return fmt.Errorf("unknown repository shape %q", name)
 			}
 			o.shapes = append(o.shapes, name)
+		}
+	}
+	for _, name := range strings.Split(*cases, ",") {
+		if name = strings.TrimSpace(name); name != "" {
+			o.cases = append(o.cases, name)
 		}
 	}
 	if o.concurrency, err = parseCounts(*concurrency); err != nil {
@@ -159,6 +172,7 @@ func runCommand(args []string) error {
 		seeds:    map[string]*seed{},
 		requests: map[string]*request{},
 		metrics:  &metrics{url: strings.TrimSuffix(*cdn, "/") + "/metrics", client: &http.Client{Timeout: 30 * time.Second}},
+		usage:    &containerUsage{node: *nodeStat, origin: *originStat, client: &http.Client{Timeout: 5 * time.Second}},
 		res:      res,
 		o:        o,
 	}
@@ -215,6 +229,7 @@ type suite struct {
 	direct, cdn target
 	repos, work string
 	metrics     *metrics
+	usage       *containerUsage
 	res         *results
 	clients     *clients
 	seeds       map[string]*seed
@@ -405,6 +420,9 @@ type caseSpec struct {
 }
 
 func (s *suite) runCase(c caseSpec) {
+	if selected := s.o.cases; len(selected) > 0 && !slices.Contains(selected, c.name) {
+		return
+	}
 	result := &caseResult{Set: c.set, Name: c.name, Question: c.question, Target: c.target.name, Concurrency: c.conc}
 	defer func() { s.res.Cases = append(s.res.Cases, result) }()
 	before := s.metrics.snapshot()
@@ -455,10 +473,17 @@ func (s *suite) runCase(c caseSpec) {
 		}
 		// Every client is at the barrier before any is released.
 		time.Sleep(300 * time.Millisecond)
+		spent := s.usage.take()
 		result.Start = time.Now()
 		close(start)
 		group.Wait()
 		result.End = time.Now()
+		after := s.usage.take()
+		used := between(spent, after)
+		result.Iters = append(result.Iters, iteration{Start: result.Start, End: result.End,
+			NodeMS: used.node.total / 1000, OriginMS: used.origin.total / 1000, DriverMS: used.driver.total / 1000,
+			NodeUserMS: used.node.user / 1000, NodeSysMS: used.node.system / 1000, NodeThrottledMS: used.node.throttled / 1000,
+			NodeRSSKB: after.node.RSSBytes / 1024})
 		result.Samples = append(result.Samples, samples...)
 		if c.cold != "" {
 			os.RemoveAll(s.repo(repo))
