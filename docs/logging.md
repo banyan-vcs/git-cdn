@@ -18,7 +18,7 @@ The command writes structured JSON to stderr. INFO is the default; use `--log-le
 | `local pack generated` | INFO | cache_key, response_bytes, duration_ms, pack_store_result (STORED/SKIPPED/FAILED/DISABLED) |
 | `authorization probe completed` | DEBUG | probe_result (LIVE/MERGED/HIT), auth_cache_ttl_ms, ref_count, duration_ms, status for relayed responses |
 | `response pack generation wait completed` / `canceled` / `retried` | DEBUG | cache_key, queue_wait_ms, safe error fields or retry reason |
-| `response pack stream selected` / `response broadcast backpressure` | DEBUG | cache_key, stream_mode (broadcast/file), response_bytes or subscriber_queue_full reason |
+| `response pack stream selected` / `response broadcast backpressure` | DEBUG | cache_key, stream_mode (broadcast/file; file with reason zero_copy where the connection sends the stored file itself), response_bytes or subscriber_queue_full reason |
 | `cache refs reconciled` | INFO when changed, otherwise DEBUG | cache_key, ref_count, roots_retired, changed, duration_ms; operation=reconcile for background work |
 | `response pack cache entry invalidated` / `response pack cache pruned` | WARN / INFO | cache_key, size_mismatch and expected/actual bytes, or entries_evicted/evicted_bytes and remaining budget |
 | `cache maintenance completed` | INFO, DEBUG when unchanged | cache_key, operation (repack/gc), changed, duration_ms |

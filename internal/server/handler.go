@@ -42,6 +42,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	finish := func() {}
 	authCacheStatus := "NONE"
 	r = r.WithContext(logging.WithLogger(r.Context(), s.logger.With("transport", "http", "method", r.Method)))
+	// On a plain listener the connection sends a stored pack itself.
+	if s.zeroCopy {
+		r = r.WithContext(withDirectResponse(r.Context()))
+	}
 	defer func() {
 		defer func() { finish() }()
 		recovered := recover()
@@ -253,7 +257,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Length", strconv.FormatInt(info.Size(), 10))
 	s.local.Add(1)
-	if _, err := io.Copy(w, file); err != nil {
+	if _, err := file.send(output); err != nil {
 		logging.Logger(r.Context(), s.logger).LogAttrs(r.Context(), slog.LevelDebug, "client transfer interrupted", logging.ErrorAttrs(err)...)
 	}
 }

@@ -68,8 +68,12 @@ scanning the directory; the index is rebuilt at startup, publication removes
 stale same-key files, and a mismatched or missing file drops out of the
 index and the directory so the next request regenerates. Concurrent
 identical requests collapse to one generation per entry — on a warm scope a
-shared-lease flight serializes the upload-pack run — and warm hits share
-one read of the entry through a bounded in-memory broadcast whose block
+shared-lease flight serializes the upload-pack run — and how a warm hit
+reaches the client depends on the connection. On a plain HTTP listener each
+hit's connection sends the stored file itself, in 64 KiB slices by sendfile
+under the write idle timeout. Over TLS and SSH, where the connection cannot
+take the file, warm hits share one read of the entry through a bounded
+in-memory broadcast whose block
 buffers come from a pooled free list (drained by the collector under memory
 pressure) and whose slow consumers fall back to their own file reads. The
 broadcast's block pool follows the configured request and SSH concurrency,
