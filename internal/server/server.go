@@ -174,6 +174,7 @@ func New(c config.Config, logger *slog.Logger) (*Server, error) {
 	// service's own connections do.
 	store.SetOutbound(cache.Outbound{Proxy: c.UpstreamProxy, CAFile: c.UpstreamCAFile})
 	store.SetPackCacheBytes(c.MaxPackCacheBytes)
+	store.SetMinFreeDiskBytes(c.MinFreeDiskBytes)
 	tune := newTuning(c)
 	headerTimeout := max(responseHeaderFloor, tune.AuthTimeout)
 	transport, err := outboundTransport(c, c.MaxConcurrentRequests, headerTimeout)

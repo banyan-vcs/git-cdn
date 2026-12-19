@@ -87,6 +87,10 @@ type Config struct {
 	MaxTempResponseBytes  int64               `json:"max_temp_response_bytes" yaml:"max_temp_response_bytes"`
 	MaxPackCacheBytes     int64               `json:"max_pack_cache_bytes" yaml:"max_pack_cache_bytes"`
 	MemoryLimitBytes      int64               `json:"memory_limit_bytes" yaml:"memory_limit_bytes"`
+	// MinFreeDiskBytes is the free space the cache volume must keep. Zero
+	// leaves the volume unjudged; below a positive floor the node stops
+	// growing the cache and passes requests upstream.
+	MinFreeDiskBytes int64 `json:"min_free_disk_bytes" yaml:"min_free_disk_bytes"`
 	// GitCgroup* confine the Git processes to control groups on Linux; a
 	// zero GitCgroupCount leaves them unconfined.
 	GitCgroupCount            int      `json:"git_cgroup_count" yaml:"git_cgroup_count"`
@@ -277,6 +281,11 @@ func (c *Config) validateLimits() error {
 	// limit would thrash the collector instead of failing loudly here.
 	if c.MemoryLimitBytes < 0 {
 		return fmt.Errorf("memory_limit_bytes must not be negative")
+	}
+	// Zero leaves the volume unjudged; a negative floor is a configuration
+	// error rather than a silent clamp.
+	if c.MinFreeDiskBytes < 0 {
+		return fmt.Errorf("min_free_disk_bytes must not be negative")
 	}
 	if c.GitCgroupCount < 0 {
 		return fmt.Errorf("git_cgroup_count must not be negative")

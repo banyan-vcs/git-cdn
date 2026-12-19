@@ -76,14 +76,27 @@ func (s *Store) maintain() {
 		case <-s.maintenance.Done():
 			return
 		case <-ticker.C:
+			// A rewrite needs room for a second copy of its objects, so a
+			// volume at its free-space floor queues nothing and runs nothing.
+			low := s.diskLow()
 			s.mu.Lock()
-			for _, e := range s.entries {
-				if e.size > 0 {
-					s.queueRepackLocked(e)
+			if !low {
+				for _, e := range s.entries {
+					if e.size > 0 {
+						s.queueRepackLocked(e)
+					}
 				}
 			}
 			s.mu.Unlock()
 		case key := <-s.repackQueue:
+			if s.diskLow() {
+				s.mu.Lock()
+				if e := s.entries[key]; e != nil {
+					e.repackPending = false
+				}
+				s.mu.Unlock()
+				continue
+			}
 			s.mu.Lock()
 			e := s.entries[key]
 			if e == nil {
@@ -334,7 +347,7 @@ func (l *Lease) rewrite(ctx context.Context, collect bool, now time.Time) (bool,
 		return size, err
 	}
 	var expired []string
-	err = watchGrowth(ctx, func() int64 { return budget }, newBytes, func(ctx context.Context) error {
+	err = watchGrowth(ctx, l.store.floorReached, func() int64 { return budget }, newBytes, func(ctx context.Context) error {
 		if !collect {
 			args := []string{"repack", "--geometric=2", "-d"}
 			for _, file := range oldFiles {

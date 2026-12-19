@@ -78,6 +78,7 @@ func TestAdminStatusAndScopesReportLiveState(t *testing.T) {
 	require.Positive(t, cache["bytes"])
 	require.Positive(t, cache["max_bytes"])
 	require.NotNil(t, body["disk_free_bytes"])
+	require.EqualValues(t, 0, body["min_free_disk_bytes"], "the status leaves out the disk floor")
 	totals, ok := body["totals"].(map[string]any)
 	require.True(t, ok, "totals section missing: %v", body)
 	require.EqualValues(t, 1, totals["local_requests"])

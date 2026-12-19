@@ -28,9 +28,14 @@ type Store struct {
 	usedBytes     int64
 	reservedBytes int64
 	packCache     atomic.Int64
-	evictions     uint64
-	evictedBytes  uint64
-	evicted       uint64
+	// minFreeDisk is the free space the cache volume must keep, zero for
+	// none; diskLowState remembers whether the last check found the volume
+	// below it, so that each transition is logged once.
+	minFreeDisk  atomic.Int64
+	diskLowState atomic.Bool
+	evictions    uint64
+	evictedBytes uint64
+	evicted      uint64
 	// trash lists evicted repository directories moved under Tmp for
 	// deletion outside mu; cleaning marks the background cleaner running.
 	trash    []string

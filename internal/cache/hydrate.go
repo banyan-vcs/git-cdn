@@ -238,6 +238,8 @@ func (l *Lease) EnsureWith(ctx context.Context, roots []string, source HydrateSo
 		case errors.Is(err, ErrHydrationBackoff):
 			attrs = append(attrs, slog.Int64("backoff_ms", l.store.hydrationWait(l.entry.key).Milliseconds()))
 			logging.Logger(ctx, l.store.Git.Logger()).LogAttrs(ctx, slog.LevelDebug, "cache hydration deferred by backoff", attrs...)
+		case errors.Is(err, ErrDiskLow):
+			logging.Logger(ctx, l.store.Git.Logger()).LogAttrs(ctx, slog.LevelDebug, "cache hydration deferred below the disk floor", attrs...)
 		default:
 			if err == ErrCapacity {
 				attrs = append(attrs, slog.String("reason", "capacity_unavailable"))
@@ -268,6 +270,12 @@ func (l *Lease) EnsureWith(ctx context.Context, roots []string, source HydrateSo
 	if l.store.hydrationBlocked(l.entry.key) {
 		phase = "backoff"
 		return false, ErrHydrationBackoff
+	}
+	// A fetch lands a new pack on the volume. Below its floor that is left
+	// undone, and like a backoff this is no failure of the scope.
+	if l.store.diskLow() {
+		phase = "disk_floor"
+		return false, ErrDiskLow
 	}
 	phase = "initialize_staging"
 	stage, err := os.MkdirTemp(l.store.Tmp, "hydrate-")
