@@ -37,7 +37,7 @@ func fakeAdmin(t *testing.T) *httptest.Server {
 		w.Write([]byte(`{"status":"` + status + `","version":"test","mode":"single","listen":"127.0.0.1:8080",` +
 			`"uptime_seconds":3660,"active_requests":` + itoa(active) + `,"active_ssh_sessions":0,` +
 			`"cache":{"entries":2,"bytes":1048576,"max_bytes":21474836480,"reserved_bytes":0},` +
-			`"disk_free_bytes":1099511627776,` +
+			`"disk_free_bytes":1099511627776,"min_free_disk_bytes":1073741824,` +
 			`"totals":{"local_requests":5,"passthrough_requests":2,"hydrated_repositories":1,"rejected_requests":0,"pack_cache_hits":3}}`))
 	})
 	mux.HandleFunc("GET /scopes", func(w http.ResponseWriter, r *http.Request) {
@@ -107,7 +107,7 @@ func TestStatusCommandPrintsSummary(t *testing.T) {
 	require.NoError(t, err)
 	require.Contains(t, out, "status    ok (version test, uptime 61m)")
 	require.Contains(t, out, "cache     2 repositories, 1.0 MiB of 20.0 GiB (0.0%)")
-	require.Contains(t, out, "1.0 TiB free")
+	require.Contains(t, out, "disk      1.0 TiB free, floor 1.0 GiB")
 	require.Contains(t, out, "active    1 requests, 0 ssh sessions")
 	require.Contains(t, out, "git       not confined to control groups")
 	require.Contains(t, out, "traffic   5 local, 2 passthrough, 1 hydrations, 3 pack hits, 0 rejected")

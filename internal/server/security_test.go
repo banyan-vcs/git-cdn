@@ -199,16 +199,42 @@ func TestRequestAdmissionQueuesForCapacity(t *testing.T) {
 	l = newRequestLimiter(1, 1)
 	l.wait = 50 * time.Millisecond
 	require.True(t, l.acquire(context.Background()))
-	// The waiting room holds one burst: a second request queues, a third
-	// is rejected at once.
-	queued := make(chan bool, 2)
-	go func() { queued <- l.acquire(context.Background()) }()
-	require.Eventually(t, func() bool { return len(l.queue) == 1 }, time.Second, time.Millisecond)
+	// The waiting room holds admissionBursts bursts: they queue, and a
+	// request beyond them is rejected at once.
+	queued := make(chan bool, admissionBursts)
+	for range admissionBursts {
+		go func() { queued <- l.acquire(context.Background()) }()
+	}
+	require.Eventually(t, func() bool { return len(l.queue) == admissionBursts }, time.Second, time.Millisecond)
 	started = time.Now()
-	require.False(t, l.acquire(context.Background()), "queue admitted beyond one burst")
+	require.False(t, l.acquire(context.Background()), "queue admitted beyond its capacity")
 	require.Less(t, time.Since(started), 20*time.Millisecond, "a request beyond the queue waited")
-	require.False(t, <-queued, "a waiter without capacity was admitted after its wait")
+	for range admissionBursts {
+		require.False(t, <-queued, "a waiter without capacity was admitted after its wait")
+	}
 	l.release()
+
+	// A burst of twice the rate is served whole — a CI fleet starting
+	// together — and in the time the rate takes to refill what it spent.
+	l = newRequestLimiter(64, 500)
+	l.wait = 3 * time.Second
+	var admitted atomic.Int32
+	var group sync.WaitGroup
+	started = time.Now()
+	for range 1000 {
+		group.Add(1)
+		go func() {
+			defer group.Done()
+			if l.acquire(context.Background()) {
+				l.release()
+				admitted.Add(1)
+			}
+		}()
+	}
+	group.Wait()
+	require.EqualValues(t, 1000, admitted.Load(), "a burst of twice the rate was not served whole")
+	require.GreaterOrEqual(t, time.Since(started), 900*time.Millisecond, "admitted before the rate refilled")
+	require.Less(t, time.Since(started), l.wait, "the last of the burst waited out the admission wait")
 }
 
 func TestTemporaryResponseFailureReleasesBudget(t *testing.T) {

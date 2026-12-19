@@ -11,7 +11,6 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -49,6 +48,9 @@ type entry struct {
 	// so the maintenance queue decides from memory instead of a directory
 	// listing under the store mutex.
 	regularPacks int
+	// hasBitmap says the same rescan found a reachability bitmap in the
+	// pack directory.
+	hasBitmap bool
 	// accessFlushed is the last persisted .access stamp; recency writes
 	// are throttled to accessFlushInterval because LRU needs seconds-level
 	// granularity, not one disk write per request. accessDirty marks a
@@ -62,6 +64,14 @@ type entry struct {
 	// lookups Stat one file instead of scanning the directory. It is guarded
 	// by Store.mu and rebuilt at startup.
 	packs map[string]*packEntry
+	// snapshotCurrent and snapshotPrevious tag the two newest ref snapshots
+	// the scope served or stored a response for; the response packs of any
+	// other snapshot are superseded and go. snapshotAt is the observation
+	// time of the current one, which keeps an older advertisement from
+	// turning the two over.
+	snapshotCurrent  string
+	snapshotPrevious string
+	snapshotAt       time.Time
 	// Reconciliation debounce: reconcileFP is the fingerprint of the last
 	// snapshot SyncRefs applied, hydrateSince counts hydrations since that
 	// application (the accumulation gate for snapshots that never drift),
@@ -82,10 +92,11 @@ type entry struct {
 	// last slot stands for.
 	activity     []uint32
 	activityHour int64
-	// gc and repack back off after a failed or capacity-skipped maintenance
-	// run.
+	// gc, repack and bitmap back off after a failed or capacity-skipped
+	// maintenance run.
 	gc     Backoff
 	repack Backoff
+	bitmap Backoff
 }
 
 // Backoff spaces out retries of work that keeps failing. The first failure
@@ -314,6 +325,9 @@ type Stats struct {
 	GCs           uint64
 	GCFailed      uint64
 	GCSkipped     uint64
+	Bitmaps       uint64
+	BitmapFailed  uint64
+	BitmapSkipped uint64
 	Reconciles    uint64
 	RootsRetired  uint64
 }
@@ -321,7 +335,7 @@ type Stats struct {
 func (s *Store) Stats() Stats {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return Stats{Bytes: s.usedBytes, MaxBytes: s.maxBytes.Load(), ReservedBytes: s.reservedBytes, Entries: len(s.entries), Evictions: s.evictions, EvictedBytes: s.evictedBytes, Repacks: s.repacks, RepackFailed: s.repackFailed, RepackSkipped: s.repackSkipped, GCs: s.gcs, GCFailed: s.gcFailed, GCSkipped: s.gcSkipped, Reconciles: s.reconciles, RootsRetired: s.rootsRetired}
+	return Stats{Bytes: s.usedBytes, MaxBytes: s.maxBytes.Load(), ReservedBytes: s.reservedBytes, Entries: len(s.entries), Evictions: s.evictions, EvictedBytes: s.evictedBytes, Repacks: s.repacks, RepackFailed: s.repackFailed, RepackSkipped: s.repackSkipped, GCs: s.gcs, GCFailed: s.gcFailed, GCSkipped: s.gcSkipped, Bitmaps: s.bitmaps, BitmapFailed: s.bitmapFailed, BitmapSkipped: s.bitmapSkipped, Reconciles: s.reconciles, RootsRetired: s.rootsRetired}
 }
 
 // Scope is one cached repository's share of the admin view: the scope key
@@ -425,6 +439,7 @@ func directorySize(path string) (int64, error) {
 type scopeMeasure struct {
 	size         int64 // logical regular-file bytes
 	regularPacks int   // object packs without a cruft .mtimes sidecar
+	bitmap       bool  // a reachability bitmap among the packs
 	// packFiles names the published response-pack entries, so the writer
 	// that measured the scope can drop index entries whose file is gone.
 	packFiles map[string]struct{}
@@ -456,11 +471,13 @@ func measureScope(path string) (scopeMeasure, error) {
 		}
 		if filepath.Dir(p) == packCache {
 			// Response-pack bytes are counted through the index, not here.
-			if filepath.Ext(p) != ".staging" {
+			// A published file is named by its entry under either name:
+			// in place, or under the staging suffix until its flush.
+			if hexed, size, tag, _ := packFileName(filepath.Base(p)); hexed != "" {
 				if m.packFiles == nil {
 					m.packFiles = make(map[string]struct{})
 				}
-				m.packFiles[filepath.Base(p)] = struct{}{}
+				m.packFiles[packName(hexed, size, tag)] = struct{}{}
 			}
 			return nil
 		}
@@ -477,6 +494,8 @@ func measureScope(path string) (scopeMeasure, error) {
 					cruft = make(map[string]bool)
 				}
 				cruft[strings.TrimSuffix(p, ".mtimes")] = true
+			case ".bitmap":
+				m.bitmap = true
 			}
 		}
 		return nil
@@ -496,7 +515,7 @@ func measureScope(path string) (scopeMeasure, error) {
 // Store.mu.
 func (s *Store) applyMeasureLocked(e *entry, m scopeMeasure) {
 	for hexed, p := range e.packs {
-		if _, present := m.packFiles[hexed+"-"+strconv.FormatInt(p.size, 10)]; !present {
+		if _, present := m.packFiles[packName(hexed, p.size, p.tag)]; !present {
 			delete(e.packs, hexed)
 			continue
 		}
@@ -505,6 +524,7 @@ func (s *Store) applyMeasureLocked(e *entry, m scopeMeasure) {
 	s.usedBytes += m.size - e.size
 	e.size = m.size
 	e.regularPacks = m.regularPacks
+	e.hasBitmap = m.bitmap
 }
 
 func (s *Store) loadEntries() error {
@@ -553,16 +573,24 @@ func (s *Store) loadEntries() error {
 // in-memory recency; the stamp only orders cold scopes after a restart.
 const accessFlushInterval = 30 * time.Second
 
-// packEntry is one indexed response-pack file: its published size and the
-// last time it was served. Recency lives in memory only; after a restart
-// it starts from the file's modification time, which is the publish time.
+// packEntry is one indexed response-pack file: its published size, the
+// snapshot it answers to and the last time it was served. Recency lives in
+// memory only; after a restart it starts from the file's modification
+// time, which is the publish time. An entry written before names carried
+// the snapshot has none.
 type packEntry struct {
 	size     int64
+	tag      string
 	accessed time.Time
+	// pending is set while the entry serves under the staging suffix,
+	// waiting for the flush that makes its data durable.
+	pending bool
 }
 
 // scanPackIndex rebuilds the response-pack index from published entry
-// names (<key hex>-<size>). Staging leftovers were swept before this runs.
+// names (<key hex>-<size>-<snapshot>). Staging leftovers were swept before
+// this runs, and none is listed: a file still under that suffix was never
+// flushed.
 func scanPackIndex(dir string) map[string]*packEntry {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -570,26 +598,18 @@ func scanPackIndex(dir string) map[string]*packEntry {
 	}
 	var index map[string]*packEntry
 	for _, entry := range entries {
-		name := entry.Name()
-		if entry.IsDir() || filepath.Ext(name) == ".staging" {
+		hexed, size, tag, pending := packFileName(entry.Name())
+		if entry.IsDir() || hexed == "" || pending {
 			continue
-		}
-		dash := strings.LastIndexByte(name, '-')
-		if dash <= 0 {
-			continue
-		}
-		size, err := strconv.ParseInt(name[dash+1:], 10, 64)
-		if err != nil || size <= 0 {
-			continue
-		}
-		if index == nil {
-			index = make(map[string]*packEntry)
 		}
 		published := time.Time{}
 		if info, err := entry.Info(); err == nil {
 			published = info.ModTime()
 		}
-		index[name[:dash]] = &packEntry{size: size, accessed: published}
+		if index == nil {
+			index = make(map[string]*packEntry)
+		}
+		index[hexed] = &packEntry{size: size, accessed: published, tag: tag}
 	}
 	return index
 }

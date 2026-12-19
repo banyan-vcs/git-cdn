@@ -12,16 +12,19 @@ The command writes structured JSON to stderr. INFO is the default; use `--log-le
 | `upstream passthrough sent again` | DEBUG | error_kind; the origin's connection failed before an answer, and a request whose body the node holds was sent once more |
 | `cache hydration started` / `cache objects hydrated` | INFO | cache_key, root_count, phase, duration_ms |
 | `cache hydration deferred by backoff` | DEBUG | cache_key, root_count, phase, backoff_ms |
+| `cache hydration deferred below the disk floor` | DEBUG | cache_key, root_count, phase, duration_ms; `min_free_disk_bytes` is not met, nothing ran and nothing backs off |
+| `cache disk below floor` / `cache disk above floor` | WARN / INFO, once per transition | free_bytes, min_free_disk_bytes |
 | `cache objects reused` / `repository lease acquired` | DEBUG | cache_key, root_count or queue_wait_ms |
 | `local fetch prepared` | INFO | cache_key, want_count, have_count, cache_status, pack_cache_hit, response_bytes, duration_ms |
-| `local fetch preparation deferred` | DEBUG | phase (hydration_backoff or generation_backoff), cache_key, want_count, have_count, duration_ms |
+| `local fetch preparation deferred` | DEBUG | phase (hydration_backoff, generation_backoff or disk_floor), cache_key, want_count, have_count, duration_ms |
 | `local pack generated` | INFO | cache_key, response_bytes, duration_ms, pack_store_result (STORED/SKIPPED/FAILED/DISABLED) |
 | `authorization probe completed` | DEBUG | probe_result (LIVE/MERGED/HIT), auth_cache_ttl_ms, ref_count, duration_ms, status for relayed responses |
 | `response pack generation wait completed` / `canceled` / `retried` | DEBUG | cache_key, queue_wait_ms, safe error fields or retry reason |
-| `response pack stream selected` / `response broadcast backpressure` | DEBUG | cache_key, stream_mode (broadcast/file), response_bytes or subscriber_queue_full reason |
+| `response pack stream selected` / `response broadcast backpressure` | DEBUG | cache_key, stream_mode (broadcast/file; file with reason zero_copy where the connection sends the stored file itself), response_bytes or subscriber_queue_full reason |
 | `cache refs reconciled` | INFO when changed, otherwise DEBUG | cache_key, ref_count, roots_retired, changed, duration_ms; operation=reconcile for background work |
-| `response pack cache entry invalidated` / `response pack cache pruned` | WARN / INFO | cache_key, size_mismatch and expected/actual bytes, or entries_evicted/evicted_bytes and remaining budget |
-| `cache maintenance completed` | INFO, DEBUG when unchanged | cache_key, operation (repack/gc), changed, duration_ms |
+| `response pack cache entry invalidated` / `response pack cache pruned` / `response pack cache superseded` | WARN / INFO | cache_key; size_mismatch and expected/actual bytes, or entries_evicted/evicted_bytes and remaining budget, or the entries and bytes of the snapshots behind the two newest a repository has seen |
+| `response pack flush failed` | WARN | cache_key, safe error fields; the entry keeps serving, and the next start sweeps it |
+| `cache maintenance completed` | INFO, DEBUG when unchanged | cache_key, operation (repack/gc/bitmap), changed, duration_ms |
 | `commit-graph generation skipped` | WARN | cache_key, safe error fields; the collection itself still succeeds |
 | `SSH connection refused by authentication throttle` | WARN | remote_ip |
 | `Git cgroups ready` | INFO, once at start | parent, buckets, placement (fork or write), memory_bytes, cpu_quota_us |

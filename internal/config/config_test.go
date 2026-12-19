@@ -27,6 +27,20 @@ func loadYAML(t *testing.T, body string) (Config, error) {
 	return Load(path)
 }
 
+// The free-space floor is off unless it is configured, and a negative one
+// is a configuration error rather than a silent clamp.
+func TestMinFreeDiskBytesIsOffUnlessConfigured(t *testing.T) {
+	const valid = "upstream:\n  url: https://gitlab.com\n"
+	c, err := loadYAML(t, valid)
+	require.NoError(t, err)
+	require.Zero(t, c.MinFreeDiskBytes)
+	c, err = loadYAML(t, valid+"min_free_disk_bytes: 1073741824\n")
+	require.NoError(t, err)
+	require.EqualValues(t, 1<<30, c.MinFreeDiskBytes)
+	_, err = loadYAML(t, valid+"min_free_disk_bytes: -1\n")
+	require.ErrorContains(t, err, "min_free_disk_bytes must not be negative")
+}
+
 func TestYAMLModeLoadingAndDefaults(t *testing.T) {
 	home, err := os.UserHomeDir()
 	require.NoError(t, err)
@@ -51,8 +65,8 @@ func TestYAMLModeLoadingAndDefaults(t *testing.T) {
 			require.EqualValues(t, 8<<20, c.MaxRequestBytes, "unexpected mode or defaults: %+v", c)
 			require.Len(t, c.AuthHeaders, 1, "unexpected mode or defaults: %+v", c)
 			require.EqualValues(t, "Authorization", c.AuthHeaders[0], "unexpected mode or defaults: %+v", c)
-			require.EqualValues(t, 16, c.MaxConcurrentRequests, "unsafe resource defaults: %+v", c)
-			require.EqualValues(t, 64, c.MaxRequestsPerSecond, "unsafe resource defaults: %+v", c)
+			require.EqualValues(t, 64, c.MaxConcurrentRequests, "unsafe resource defaults: %+v", c)
+			require.EqualValues(t, 256, c.MaxRequestsPerSecond, "unsafe resource defaults: %+v", c)
 			require.EqualValues(t, 4<<30, c.MaxTempResponseBytes, "unsafe resource defaults: %+v", c)
 			require.EqualValues(t, "30s", c.WriteIdleTimeout, "unsafe resource defaults: %+v", c)
 			require.EqualValues(t, "10m", c.RequestTimeout, "unsafe resource defaults: %+v", c)

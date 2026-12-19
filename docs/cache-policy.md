@@ -30,7 +30,19 @@ The service's newly created temporary repositories use reftable even when servin
 
 `repack_pack_threshold` defaults to 32 (minimum 2) and `repack_timeout` defaults to two minutes. A bounded background queue coalesces maintenance, and idle-only acquisition uses the existing repository gate. Active and waiting clients pin their repository. Maintenance also consumes the global native Git process limit.
 
-`git repack --geometric=2 -d` runs in a temporary copy with hardlinked immutable objects and copied metadata. New-file bytes have a capacity reservation and are checked every 200 ms and before publication. The staged pack set must have complete ref dependencies before new packs are installed and old packs are removed. Failed or timed-out generation preserves the existing pack set. Capacity shortages skip maintenance. A failure is retried on a later repository access or scan once its backoff has passed: one minute after the first failure, doubling up to an hour. An attempt that a queued request cancels is neither a failure nor a success — it keeps its place in the schedule — so a busy repository does not accumulate backoff it never earned. The queue decides from the pack count recorded by the last writer; it does not list the directory while holding the store mutex.
+`git repack --geometric=2 -d` runs in a temporary copy with hardlinked immutable objects and copied metadata. New-file bytes have a capacity reservation and are checked every 200 ms and before publication. The reservation covers the scope's object bytes plus a margin for what the rewrite adds, a sixteenth of them and half the pack index bytes with a floor of one mebibyte: a collection writes a reachability bitmap beside the new pack, and on a history of many small commits that bitmap alone is several times the floor. The staged pack set must have complete ref dependencies before new packs are installed and old packs are removed. Failed or timed-out generation preserves the existing pack set. Capacity shortages skip maintenance. A failure is retried on a later repository access or scan once its backoff has passed: one minute after the first failure, doubling up to an hour. An attempt that a queued request cancels is neither a failure nor a success — it keeps its place in the schedule — so a busy repository does not accumulate backoff it never earned. The queue decides from the pack count recorded by the last writer; it does not list the directory while holding the store mutex.
+
+## Reachability bitmaps
+
+A collection's full repack writes a reachability bitmap beside the pack it repacks into, and upload-pack, reading the scope through a view's alternates, copies the stored objects into a clone instead of encoding them again. On Git 2.47.3, generating a clone of a 104 MB repository of 115,000 objects took 633 ms without a bitmap and 341 ms with one. A response is stored once it is generated, so the bitmap pays for the first response to each snapshot and for fetches that reach into the stored history, not for the responses served again.
+
+A scope has none until its first collection. Idle maintenance gives it one without rewriting a pack: `git multi-pack-index write --bitmap` runs in a staging copy, and the index and its bitmap are installed by rename under a capacity reservation, like a repack's output. The minute-based scan queues the step, not every release of the scope: a request that arrives cancels it, and a repository with steady traffic would restart it in every gap. On the repository above the step takes half a second and adds 4.5 MB: a 3.7 MB index and the 0.8 MB bitmap. On a 4 MB repository it takes a fifth of a second and adds 0.7 MB, a sixth of the pack. The bytes leave with the index at the first collection.
+
+The step runs for a scope of at most two regular packs: the one a first hydration leaves, and that one plus what a geometric repack merges the small packs into. An index over many small packs is left out on purpose. On Git 2.47.3 a fetch of the newest twenty commits, each with a 1.5 MB blob, took 70–75 ms while an index covered the packs and 4 ms without one, bitmap or not; a fetch of the newest commit took 2–3 ms throughout. A scope with more packs and no bitmap gets one from its collection.
+
+Any bitmap is read by every upload-pack before it can tell whether the request has use for it, the one beside a single pack no less than an index. From the page cache that is under a millisecond. A request that finds the pages evicted pays for reading them back: with the pages dropped by hand in a container, a fetch of one commit took 20–40 ms longer with the index and its bitmap and 15–50 ms longer with the bitmap a collection writes, while dropping the pack's index alone changed nothing. In the performance harness, whose driver builds a client clone for every case, small fetches took 4 ms longer while an index was present.
+
+A geometric repack drops the index, because it may remove packs the index names, and the step runs again for what the repack left. A collection replaces both files with the bitmap beside the new pack.
 
 ## Unreachable-object retention
 
@@ -38,7 +50,7 @@ The service's newly created temporary repositories use reftable even when servin
 
 GC also rebuilds the commit-graph, the one pass that already touches every commit: `git commit-graph write --reachable` runs in staging and the file is installed by rename with the packs. Ancestry checks — client haves, include-tag targets and the pinned-root index — then stop at generation boundaries instead of walking whole histories. The graph's growth over the graph it replaces needs its own capacity reservation; when it does not fit, the repository keeps its previous graph or none, and stays correct either way.
 
-`gc_retention` defaults to 336 hours and cannot be shorter than 14 days. Cruft repack (`-a -d --cruft --cruft-expiration=<cutoff>`) and loose pruning run in a private repository. Recent unreachable objects and dependencies are retained using object mtimes and `.mtimes`; these are storage ages, not commit author/committer dates. Geometric repack excludes cruft packs, and publication includes their `.mtimes` sidecars.
+`gc_retention` defaults to 336 hours and cannot be shorter than 14 days. Cruft repack (`-a -d --cruft --cruft-expiration=<cutoff>`) and loose pruning run in a private repository; the repack writes a reachability bitmap beside the new pack (see Reachability bitmaps). Recent unreachable objects and dependencies are retained using object mtimes and `.mtimes`; these are storage ages, not commit author/committer dates. Geometric repack excludes cruft packs, and publication includes their `.mtimes` sidecars.
 
 Ref reconciliation moves removed roots to `refs/cache/retained/<oid>` and persists their removal time in `.gc-retained`. A renewed live root clears its old grace period; a later removal starts a new period. Whole histories receive at least 14 days from unpinning, even when their object storage is older. Missing ref timestamp metadata renews the grace period conservatively. Internal grace refs never authorize reads or appear in client ref views.
 
@@ -52,9 +64,19 @@ Cacheable requests — done-terminated fetches without client haves, which
 includes shallow and filtered shapes — reuse their completed responses
 verbatim. Entries live under `repos/<identity>/packcache/`, keyed by the
 repository identity, the exact decoded request bytes and the live ref
-snapshot, so a new tip or tag produces a new key. A hit streams the stored
-file without consulting repository objects, hydration or upload-pack; the
-per-request upstream authorization probe is unchanged. Entry bytes count
+snapshot, so a new tip or tag produces a new key. The entry's name carries
+that snapshot. A repository keeps the entries of the two newest snapshots
+it has served or stored a response for and drops the rest when the next
+response is stored, or when its storage refs catch up — the only chance
+for a repository that keeps serving warm hits. Nothing asks for those
+entries again, and until the per-repository limit they used to hold their
+bytes. The previous snapshot keeps its place because requests authorized
+before a push are still finishing, and an origin whose advertisement flaps
+between two states keeps both sides. An entry written before names carried
+a snapshot counts as the previous one until the next turn. A hit streams
+the stored file without consulting repository objects, hydration or
+upload-pack; the per-request upstream authorization probe is unchanged.
+Entry bytes count
 toward the scope size and the persistent budget from the moment they are
 stored, whichever lease stored them: the in-memory index is the authority
 for those bytes, and a directory rescan adds the indexed sizes instead of
@@ -68,14 +90,25 @@ scanning the directory; the index is rebuilt at startup, publication removes
 stale same-key files, and a mismatched or missing file drops out of the
 index and the directory so the next request regenerates. Concurrent
 identical requests collapse to one generation per entry — on a warm scope a
-shared-lease flight serializes the upload-pack run — and warm hits share
-one read of the entry through a bounded in-memory broadcast whose block
+shared-lease flight serializes the upload-pack run — and how a warm hit
+reaches the client depends on the connection. On a plain HTTP listener each
+hit's connection sends the stored file itself, in 64 KiB slices by sendfile
+under the write idle timeout. Over TLS and SSH, where the connection cannot
+take the file, warm hits share one read of the entry through a bounded
+in-memory broadcast whose block
 buffers come from a pooled free list (drained by the collector under memory
 pressure) and whose slow consumers fall back to their own file reads. The
 broadcast's block pool follows the configured request and SSH concurrency,
 so raising those limits does not leave a fast stream waiting on a slow
-reader's slots. Startup also sweeps staging leftovers of interrupted
-publications under the directory lock. See
+reader's slots. A stored entry serves at once, but under the staging suffix
+until a background flush has synced its data and renamed it into place: the
+node writes these files from the page cache, and after a crash a directory
+entry committed ahead of its bytes would otherwise leave a file with its
+full size and none of its content, which the size check cannot tell. A
+flush that fails leaves the entry serving. Startup sweeps every staging
+file under the directory lock — the leftovers of interrupted publications
+and the entries the previous process had not flushed — and a clean shutdown
+flushes what is still waiting. See
 [Configuration](configuration.md#response-pack-cache).
 
 ## Temporary storage
@@ -83,6 +116,8 @@ publications under the directory lock. See
 The persistent budget excludes directory/block overhead, store infrastructure and `tmp/`. Each staging repository is checked against the same limit before publication and every 200 ms while fetching. Writes can temporarily exceed that check between samples. Local response files use `max_response_bytes` per file and a global `max_temp_response_bytes` budget (4 GiB by default). The global reservation remains held after Git process completion until file removal; exhausted generation falls back before committing local output. Startup clears orphaned service temporary files under the directory lock.
 
 Concurrent staging and response files need additional space. These limits are admission controls, not a filesystem quota on the entire cache directory. Track disk usage in addition to exported cache metrics. Request admission and transfer deadlines bound active responses; see [HTTP security](http-security.md).
+
+`min_free_disk_bytes` puts a floor under the free space of the cache volume; it is off by default. Below it the node stops growing the cache: missing roots are not fetched, responses are not stored for reuse, and idle repositories are neither repacked nor collected — a rewrite needs room for a second copy of its objects. Requests pass through upstream as they do during backoff, and nothing backs off: the state is the volume's, not a repository's. The floor evicts nothing. `max_cache_bytes` stays the control over how much of the volume the cache holds; a node that sits at its floor has a budget larger than its volume. Entering and leaving the state are logged, `/status` reports the floor beside the free bytes, and `gitcdn_disk_floor_bytes` exports it so an alert can compare it with `gitcdn_disk_free_bytes`.
 
 ## Metrics and verification
 

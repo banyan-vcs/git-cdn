@@ -28,6 +28,40 @@ func (l *Lease) complete(ctx context.Context, roots []string, all bool) bool {
 	return err == nil
 }
 
+// maxVerifiedRefs bounds the refs a walk may leave out: each costs a commit
+// parse and a tree marking. A repository with more refs than this takes
+// the walk over the whole closure.
+const maxVerifiedRefs = 16384
+
+// closureInput is the stdin of a walk from roots. With verified — one
+// object per ref, after a full walk found their closures complete — the
+// refs are negated, everything reachable from them counts as present, and
+// the walk covers only what the roots add: it stops where the roots'
+// history meets theirs.
+func closureInput(roots, verified []string) string {
+	if len(verified) > maxVerifiedRefs {
+		verified = nil
+	}
+	var in strings.Builder
+	for _, root := range roots {
+		in.WriteString(root)
+		in.WriteString("\n")
+	}
+	for _, oid := range uniqueOIDs(verified) {
+		in.WriteString("^")
+		in.WriteString(oid)
+		in.WriteString("\n")
+	}
+	return in.String()
+}
+
+// walk fails when an object reachable from roots is missing; see
+// closureInput for what verified leaves out.
+func (l *Lease) walk(ctx context.Context, dir string, roots, verified []string) error {
+	return l.store.Git.Run(l.scope(ctx), dir, strings.NewReader(closureInput(roots, verified)), io.Discard, nil,
+		"rev-list", "--objects", "--missing=error", "--quiet", "--stdin")
+}
+
 // rootsIndexMinScopeBytes gates the indexed completeness check by scope
 // size. Consulting the index costs two git processes; the full walk it can
 // replace costs one process plus a traversal of every object. Small scopes
@@ -204,6 +238,8 @@ func (l *Lease) EnsureWith(ctx context.Context, roots []string, source HydrateSo
 		case errors.Is(err, ErrHydrationBackoff):
 			attrs = append(attrs, slog.Int64("backoff_ms", l.store.hydrationWait(l.entry.key).Milliseconds()))
 			logging.Logger(ctx, l.store.Git.Logger()).LogAttrs(ctx, slog.LevelDebug, "cache hydration deferred by backoff", attrs...)
+		case errors.Is(err, ErrDiskLow):
+			logging.Logger(ctx, l.store.Git.Logger()).LogAttrs(ctx, slog.LevelDebug, "cache hydration deferred below the disk floor", attrs...)
 		default:
 			if err == ErrCapacity {
 				attrs = append(attrs, slog.String("reason", "capacity_unavailable"))
@@ -235,6 +271,12 @@ func (l *Lease) EnsureWith(ctx context.Context, roots []string, source HydrateSo
 		phase = "backoff"
 		return false, ErrHydrationBackoff
 	}
+	// A fetch lands a new pack on the volume. Below its floor that is left
+	// undone, and like a backoff this is no failure of the scope.
+	if l.store.diskLow() {
+		phase = "disk_floor"
+		return false, ErrDiskLow
+	}
 	phase = "initialize_staging"
 	stage, err := os.MkdirTemp(l.store.Tmp, "hydrate-")
 	if err != nil {
@@ -249,19 +291,36 @@ func (l *Lease) EnsureWith(ctx context.Context, roots []string, source HydrateSo
 			return false, err
 		}
 	}
-	// Use previous roots for negotiation only if their dependency graph is intact.
+	// Use previous roots for negotiation only if their dependency graph is
+	// intact. A walk that found it intact also names what the later walks
+	// may leave out: the closures of every ref.
 	phase = "negotiate"
+	var verified []string
 	if exists && l.complete(ctx, nil, true) {
 		objects := filepath.Join(l.Dir, "objects")
 		if err := os.WriteFile(filepath.Join(stage, "objects", "info", "alternates"), []byte(objects+"\n"), 0600); err != nil {
 			return false, err
 		}
-		refs, err := g.Output(ctx, l.Dir, "", "for-each-ref", "--format=update %(refname) %(objectname)", "refs/cache/roots/")
+		refs, err := g.Output(ctx, l.Dir, "", "for-each-ref", "--format=%(refname) %(objectname)")
 		if err != nil {
 			return false, err
 		}
-		if len(refs) > 0 {
-			if err := g.Run(ctx, stage, strings.NewReader(string(refs)), io.Discard, nil, "update-ref", "--stdin"); err != nil {
+		var updates strings.Builder
+		for _, line := range strings.Split(strings.TrimSpace(string(refs)), "\n") {
+			if line == "" {
+				continue
+			}
+			name, oid, found := strings.Cut(line, " ")
+			if !found {
+				return false, fmt.Errorf("invalid cached ref")
+			}
+			verified = append(verified, oid)
+			if strings.HasPrefix(name, "refs/cache/roots/") {
+				fmt.Fprintf(&updates, "update %s %s\n", name, oid)
+			}
+		}
+		if updates.Len() > 0 {
+			if err := g.Run(ctx, stage, strings.NewReader(updates.String()), io.Discard, nil, "update-ref", "--stdin"); err != nil {
 				return false, err
 			}
 		}
@@ -273,11 +332,11 @@ func (l *Lease) EnsureWith(ctx context.Context, roots []string, source HydrateSo
 		return false, err
 	}
 	phase = "verify_objects"
-	if err := g.Run(ctx, stage, strings.NewReader(strings.Join(roots, "\n")+"\n"), io.Discard, nil, "rev-list", "--objects", "--missing=error", "--quiet", "--stdin"); err != nil {
+	if err := l.walk(ctx, stage, roots, verified); err != nil {
 		return false, err
 	}
 	phase = "publish_objects"
-	if err := l.publish(ctx, stage, roots, exists); err != nil {
+	if err := l.publish(ctx, stage, roots, exists, verified); err != nil {
 		return false, err
 	}
 	// Hydrations grow the root set; the count feeds the accumulation gate

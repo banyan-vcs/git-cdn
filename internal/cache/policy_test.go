@@ -143,7 +143,7 @@ func publishBytes(t *testing.T, l *Lease, size int) error {
 	require.NoError(t, err)
 	defer os.RemoveAll(stage)
 	require.NoError(t, os.WriteFile(filepath.Join(stage, "data"), make([]byte, size), 0600))
-	return l.publish(context.Background(), stage, nil, false)
+	return l.publish(context.Background(), stage, nil, false, nil)
 }
 
 func storedBytes(t *testing.T, s *Store, name string, size int) string {

@@ -41,14 +41,18 @@ func regularPackCount(dir string) int {
 
 // Caller holds mu. Idle-only maintenance shares the same gate as hydration,
 // ref reconciliation and serving views; queued requests also pin repositories.
-func (s *Store) queueRepackLocked(e *entry) {
+// A release may queue a collection or a geometric repack. The bitmap step is
+// queued by a scan only: any request that arrives cancels it, so a repository
+// with steady traffic would otherwise restart it in every gap between two
+// requests.
+func (s *Store) queueRepackLocked(e *entry, scan bool) {
 	if s.repackQueue == nil || s.maintenance.Err() != nil || e.repackPending || e.users != 0 {
 		return
 	}
 	// The pack count comes from the writer's last rescan: reading the
 	// directory here put filesystem work on the store mutex of every
 	// request whose lease made a scope idle.
-	if !s.gcDueLocked(e, time.Now()) && !(e.regularPacks >= s.repack.PackThreshold && e.repack.Due(time.Now())) {
+	if !s.gcDueLocked(e, time.Now()) && !(e.regularPacks >= s.repack.PackThreshold && e.repack.Due(time.Now())) && !(scan && s.bitmapDueLocked(e, time.Now())) {
 		return
 	}
 	select {
@@ -76,14 +80,27 @@ func (s *Store) maintain() {
 		case <-s.maintenance.Done():
 			return
 		case <-ticker.C:
+			// A rewrite needs room for a second copy of its objects, so a
+			// volume at its free-space floor queues nothing and runs nothing.
+			low := s.diskLow()
 			s.mu.Lock()
-			for _, e := range s.entries {
-				if e.size > 0 {
-					s.queueRepackLocked(e)
+			if !low {
+				for _, e := range s.entries {
+					if e.size > 0 {
+						s.queueRepackLocked(e, true)
+					}
 				}
 			}
 			s.mu.Unlock()
 		case key := <-s.repackQueue:
+			if s.diskLow() {
+				s.mu.Lock()
+				if e := s.entries[key]; e != nil {
+					e.repackPending = false
+				}
+				s.mu.Unlock()
+				continue
+			}
 			s.mu.Lock()
 			e := s.entries[key]
 			if e == nil {
@@ -97,7 +114,9 @@ func (s *Store) maintain() {
 			}
 			now := time.Now()
 			collect := s.gcDueLocked(e, now)
-			if !collect && !e.repack.Due(now) {
+			repackDue := !collect && e.repack.Due(now)
+			bitmapDue := s.bitmapDueLocked(e, now)
+			if !collect && !repackDue && !bitmapDue {
 				s.mu.Unlock()
 				continue
 			}
@@ -112,17 +131,27 @@ func (s *Store) maintain() {
 			e.cancelMaint = cancel
 			s.mu.Unlock()
 			l := &Lease{Dir: filepath.Join(s.Root, "repos", key, "repo.git"), store: s, entry: e}
+			// A geometric repack goes ahead of the bitmap step when it has
+			// work: it drops the index the step would write.
 			operation := "repack"
-			if collect {
+			switch {
+			case collect:
 				operation = "gc"
+			case !repackDue || regularPackCount(l.Dir) < s.repack.PackThreshold:
+				operation = "bitmap"
 			}
 			ctx = logging.WithLogger(ctx, s.Git.Logger().With("cache_key", key, "operation", operation))
 			started := time.Now()
 			var changed bool
 			var err error
-			if collect {
+			switch {
+			case collect:
 				changed, err = l.Collect(ctx)
-			} else if regularPackCount(l.Dir) < s.repack.PackThreshold {
+			case operation == "repack":
+				changed, err = l.Repack(ctx)
+			case bitmapDue:
+				changed, err = l.WriteBitmap(ctx)
+			default:
 				// The cached count ran ahead of the directory; nothing to do.
 				cancel()
 				s.mu.Lock()
@@ -132,8 +161,6 @@ func (s *Store) maintain() {
 				// requeued at once and does not refresh the scope's recency.
 				l.release(false)
 				continue
-			} else {
-				changed, err = l.Repack(ctx)
 			}
 			// A queued request cancels maintenance to proceed. That is
 			// neither a failure nor a success: the attempt counts for
@@ -155,7 +182,8 @@ func (s *Store) maintain() {
 			e.cancelMaint = nil
 			if !preempted {
 				backoff := &e.repack
-				if collect {
+				switch {
+				case collect:
 					backoff = &e.gc
 					switch {
 					case err != nil:
@@ -165,7 +193,17 @@ func (s *Store) maintain() {
 					default:
 						s.gcSkipped++
 					}
-				} else {
+				case operation == "bitmap":
+					backoff = &e.bitmap
+					switch {
+					case err != nil:
+						s.bitmapFailed++
+					case changed:
+						s.bitmaps++
+					default:
+						s.bitmapSkipped++
+					}
+				default:
 					switch {
 					case err != nil:
 						s.repackFailed++
@@ -188,6 +226,15 @@ func (s *Store) maintain() {
 			// Release must not immediately requeue failed/no-op geometric packs
 			// or refresh the scope's LRU timestamp.
 			l.release(false)
+			if operation == "repack" {
+				// The repack dropped the multi-pack index. A scope left
+				// without a bitmap is queued again now, not at the next scan.
+				s.mu.Lock()
+				if current := s.entries[key]; current != nil {
+					s.queueRepackLocked(current, true)
+				}
+				s.mu.Unlock()
+			}
 		}
 	}
 }
@@ -206,57 +253,36 @@ func (l *Lease) Collect(ctx context.Context) (bool, error) {
 	return l.rewrite(ctx, true, time.Now())
 }
 
-func (l *Lease) rewrite(ctx context.Context, collect bool, now time.Time) (bool, error) {
-	ctx = l.scope(ctx)
-	if err := ctx.Err(); err != nil {
-		return false, err
-	}
-	if !l.complete(ctx, nil, true) {
-		return false, fmt.Errorf("cannot repack an incomplete repository")
-	}
-	oldFiles, err := os.ReadDir(filepath.Join(l.Dir, "objects", "pack"))
-	if err != nil {
-		return false, err
-	}
-	objectBytes, err := directorySize(filepath.Join(l.Dir, "objects"))
-	if err != nil {
-		return false, err
-	}
-	// The ceiling and the scope's size are read under the store lock: a
-	// reload moves one, a forgotten pack index the other. reserve admits
-	// the budget again.
-	l.store.mu.Lock()
-	budget := min(objectBytes+(1<<20), l.store.maxBytes.Load()-l.entry.size)
-	l.store.mu.Unlock()
-	if budget <= 0 {
-		return false, nil
-	}
-	r, err := l.reserve(budget)
-	if err != nil {
-		return false, nil
-	}
-	defer r.release()
-	stage, err := os.MkdirTemp(l.store.Tmp, "repack-")
-	if err != nil {
-		return false, err
-	}
-	defer os.RemoveAll(stage)
-	// A collection rebuilds the commit-graph in staging; graphReady marks
-	// the one that passed admission and is to be installed.
-	var previousGraph int64
-	if info, err := os.Stat(filepath.Join(l.Dir, "objects", "info", "commit-graph")); err == nil {
-		previousGraph = info.Size()
-	}
-	graph, graphReady := filepath.Join(stage, "objects", "info", "commit-graph"), false
+// rewriteHeadroom is what a rewrite may add to the object directory beyond
+// the bytes already there. A collection writes a reachability bitmap beside
+// the new pack, about a sixth of what the pack indexes weigh, and its pack
+// comes out a little larger or smaller than the one it replaces; a geometric
+// repack adds nothing beyond the merged pack. The margin is a sixteenth of
+// the object bytes plus half the index bytes, with a floor for small scopes.
+// A fixed mebibyte failed every collection of a large scope, whose bitmap
+// alone outgrew it.
+func rewriteHeadroom(objectBytes, indexBytes int64) int64 {
+	return max(objectBytes/16+indexBytes/2, 1<<20)
+}
+
+// stageScope prepares a maintenance step in stage: a repository whose
+// immutable object files are hard links to the scope's, so Git may delete
+// its links while the published files stay intact and a file the step left
+// alone is recognised at installation, and whose other files are copies.
+// The commit-graph and the multi-pack index are left out: a collection
+// rebuilds the graph, and every rewrite drops the index, which names packs
+// a repack may remove. It returns the linked files by their paths relative
+// to the scope.
+func stageScope(ctx context.Context, dir, stage string) (map[string]os.FileInfo, error) {
 	shared := make(map[string]os.FileInfo)
-	if err := filepath.WalkDir(l.Dir, func(path string, entry os.DirEntry, err error) error {
+	err := filepath.WalkDir(dir, func(path string, entry os.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		relative, err := filepath.Rel(l.Dir, path)
+		relative, err := filepath.Rel(dir, path)
 		if err != nil {
 			return err
 		}
@@ -274,6 +300,9 @@ func (l *Lease) rewrite(ctx context.Context, collect bool, now time.Time) (bool,
 			if entry.IsDir() {
 				return filepath.SkipDir
 			}
+			return nil
+		}
+		if len(parts) == 3 && parts[0] == "objects" && parts[1] == "pack" && strings.HasPrefix(parts[2], multiPackIndex) {
 			return nil
 		}
 		immutable := len(parts) == 3 && parts[0] == "objects" &&
@@ -295,7 +324,65 @@ func (l *Lease) rewrite(ctx context.Context, collect bool, now time.Time) (bool,
 			return err
 		}
 		return os.WriteFile(target, data, 0600)
-	}); err != nil {
+	})
+	return shared, err
+}
+
+func (l *Lease) rewrite(ctx context.Context, collect bool, now time.Time) (bool, error) {
+	ctx = l.scope(ctx)
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if !l.complete(ctx, nil, true) {
+		// A waiting request cancels the walk; the repository is not
+		// incomplete, and the attempt must count for nothing.
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		return false, fmt.Errorf("cannot repack an incomplete repository")
+	}
+	oldFiles, err := os.ReadDir(filepath.Join(l.Dir, "objects", "pack"))
+	if err != nil {
+		return false, err
+	}
+	objectBytes, err := directorySize(filepath.Join(l.Dir, "objects"))
+	if err != nil {
+		return false, err
+	}
+	var indexBytes int64
+	for _, file := range oldFiles {
+		if info, err := file.Info(); err == nil && strings.HasSuffix(file.Name(), ".idx") {
+			indexBytes += info.Size()
+		}
+	}
+	// The ceiling and the scope's size are read under the store lock: a
+	// reload moves one, a forgotten pack index the other. reserve admits
+	// the budget again.
+	l.store.mu.Lock()
+	budget := min(objectBytes+rewriteHeadroom(objectBytes, indexBytes), l.store.maxBytes.Load()-l.entry.size)
+	l.store.mu.Unlock()
+	if budget <= 0 {
+		return false, nil
+	}
+	r, err := l.reserve(budget)
+	if err != nil {
+		return false, nil
+	}
+	defer r.release()
+	stage, err := os.MkdirTemp(l.store.Tmp, "repack-")
+	if err != nil {
+		return false, err
+	}
+	defer os.RemoveAll(stage)
+	// A collection rebuilds the commit-graph in staging; graphReady marks
+	// the one that passed admission and is to be installed.
+	var previousGraph int64
+	if info, err := os.Stat(filepath.Join(l.Dir, "objects", "info", "commit-graph")); err == nil {
+		previousGraph = info.Size()
+	}
+	graph, graphReady := filepath.Join(stage, "objects", "info", "commit-graph"), false
+	shared, err := stageScope(ctx, l.Dir, stage)
+	if err != nil {
 		return false, err
 	}
 	newBytes := func() (int64, error) {

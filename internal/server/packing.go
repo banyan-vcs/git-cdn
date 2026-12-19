@@ -81,11 +81,30 @@ func (s *Server) served(scope, site string, snapshot protocol.Snapshot) {
 	s.store.Reconcile(scope, snapshot)
 }
 
-// warmResponse wraps a stored pack entry for streaming. Concurrent
-// identical requests share one read through a response broadcast; a
-// subscriber that cannot keep up detaches and finishes from its own file
-// reads, and joining falls back to a private stream when no broadcast can
-// take the subscription.
+// directKey marks the context of a fetch whose connection answers from the
+// stored file itself: a request on a plain HTTP listener, which sends the
+// file by sendfile. SSH sessions and TLS listeners cannot do that — their
+// identical warm responses keep sharing one read through a broadcast — and
+// nothing marks their contexts.
+type directKey struct{}
+
+// withDirectResponse marks the context of a request answered from the file.
+func withDirectResponse(ctx context.Context) context.Context {
+	return context.WithValue(ctx, directKey{}, true)
+}
+
+func directResponse(ctx context.Context) bool {
+	direct, _ := ctx.Value(directKey{}).(bool)
+	return direct
+}
+
+// warmResponse wraps a stored pack entry for streaming. A request whose
+// connection sends the file itself gets exactly that, and identical
+// concurrent responses read the entry each on their own. For the others —
+// SSH sessions, a TLS listener — concurrent identical requests share one
+// read through a response broadcast; a subscriber that cannot keep up
+// detaches and finishes from its own file reads, and joining falls back to
+// a private stream when no broadcast can take the subscription.
 func (s *Server) warmResponse(ctx context.Context, scope string, key []byte, stored *os.File, unpin func()) *responseFile {
 	fallback := &responseFile{file: stored, budget: s.responses, limit: s.config.MaxResponseBytes, persist: true, unpin: unpin}
 	info, err := stored.Stat()
@@ -93,6 +112,11 @@ func (s *Server) warmResponse(ctx context.Context, scope string, key []byte, sto
 		return fallback
 	}
 	fallback.size = info.Size()
+	if directResponse(ctx) {
+		fallback.direct = true
+		logging.Logger(ctx, s.logger).DebugContext(ctx, "response pack stream selected", "cache_key", scope, "stream_mode", "file", "reason", "zero_copy", "response_bytes", info.Size())
+		return fallback
+	}
 	broadcast := responseKey(scope, key)
 	sub := s.fanouts.join(broadcast, stored.Name(), stored, func() {
 		s.fanoutDetached.Add(1)
@@ -143,11 +167,13 @@ func (c *flightCache) waitOrLead(key string) (<-chan struct{}, func()) {
 
 // tagRoots expands the root set with the snapshot tags whose targets descend
 // from wants — the tags an include-tag response can carry, because
-// upload-pack sends a tag only when its target is in the pack. One batched
-// decision covers every tag in the snapshot, so the count follows the
-// repository and not a local budget: a repository with thousands of tags
-// keeps fetching from the cache.
-func tagRoots(ctx context.Context, lease *cache.Lease, snapshot protocol.Snapshot, wants []string) ([]string, error) {
+// upload-pack sends a tag only when its target is in the pack. A target
+// under the wants has their closures, so only the tag objects themselves
+// are in question: cached names the tags the scope holds whole and missing
+// the ones hydration has to fetch. One batched decision covers every tag in
+// the snapshot, so the count follows the repository and not a local
+// budget: a repository with thousands of tags keeps fetching from the cache.
+func tagRoots(ctx context.Context, lease *cache.Lease, snapshot protocol.Snapshot, wants []string) (cached, missing []string, err error) {
 	var tags []protocol.Ref
 	var targets []string
 	for _, ref := range snapshot.Refs {
@@ -158,19 +184,33 @@ func tagRoots(ctx context.Context, lease *cache.Lease, snapshot protocol.Snapsho
 		targets = append(targets, tagTarget(ref))
 	}
 	if len(tags) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 	within, err := lease.AncestorsWithin(ctx, targets, wants)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	var roots []string
+	var covered []protocol.Ref
 	for _, ref := range tags {
 		if within[tagTarget(ref)] {
-			roots = append(roots, ref.OID)
+			covered = append(covered, ref)
 		}
 	}
-	return roots, nil
+	if len(covered) == 0 {
+		return nil, nil, nil
+	}
+	served, err := lease.TagChains(ctx, covered)
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, ref := range covered {
+		if served[ref.OID] {
+			cached = append(cached, ref.OID)
+		} else {
+			missing = append(missing, ref.OID)
+		}
+	}
+	return cached, missing, nil
 }
 
 func tagTarget(ref protocol.Ref) string {
@@ -180,14 +220,21 @@ func tagTarget(ref protocol.Ref) string {
 	return ref.OID
 }
 
-// localRequest keeps only the haves that name cached commits inside the
-// authorized root histories and removes the others from the request bytes.
-// A developer's unpushed commits are sent as haves before anything the
-// cache knows; they are not acknowledged by upload-pack either way, so the
-// response to the narrowed request is a superset of the original one and
-// stays correct. Upload-pack never sees a have the caller is not known to
-// hold, which keeps acknowledgement from revealing an object's existence.
-func localRequest(ctx context.Context, lease *cache.Lease, fetch protocol.Fetch, roots []string, data []byte) ([]byte, error) {
+// localRequest keeps the haves that name cached commits inside the
+// authorized root histories, or an object the snapshot advertised to this
+// caller, and removes the others from the request bytes. A developer's
+// unpushed commits are sent as haves before anything the cache knows; they
+// are not acknowledged by upload-pack either way, so the response to the
+// narrowed request is a superset of the original one and stays correct.
+// Upload-pack never sees a have the caller is not known to hold, which
+// keeps acknowledgement from revealing an object's existence.
+//
+// An advertised tip is held by whoever fetched it, and it is usually
+// newer than what is being fetched: the tag pass that follows a fetch, or
+// an unshallow, wants older commits and names the tip as a have. Upload-pack
+// told about it leaves everything under the tip out of the pack; told
+// nothing, it sends the wanted history whole.
+func localRequest(ctx context.Context, lease *cache.Lease, fetch protocol.Fetch, roots []string, snapshot protocol.Snapshot, data []byte) ([]byte, error) {
 	if len(fetch.Haves) == 0 {
 		return data, nil
 	}
@@ -195,9 +242,16 @@ func localRequest(ctx context.Context, lease *cache.Lease, fetch protocol.Fetch,
 	if err != nil {
 		return nil, err
 	}
+	advertised := make(map[string]bool, 2*len(snapshot.Refs))
+	for _, ref := range snapshot.Refs {
+		advertised[ref.OID] = true
+		if ref.Peeled != "" {
+			advertised[ref.Peeled] = true
+		}
+	}
 	return protocol.FilterRequest(data, func(line string) bool {
 		oid, ok := strings.CutPrefix(line, "have ")
-		return ok && !within[oid]
+		return ok && !within[oid] && !advertised[oid]
 	}), nil
 }
 
@@ -284,6 +338,43 @@ func (s *Server) storedUnderLease(ctx context.Context, scope string, key []byte,
 	return nil
 }
 
+// negotiationReply is the acknowledgment round the node answers itself.
+// The client sent haves and no done, so it waits for acknowledgments
+// before its next round, and the node dropped every have: upload-pack would
+// see a request without haves and answer with the packfile at once, which
+// a client that asked for acknowledgments rejects. Nothing is common, so
+// the round is a NAK, and the client goes on to send what else it holds —
+// a developer's first round of haves can be nothing but unpushed commits.
+func negotiationReply(fetch protocol.Fetch, request []byte) ([]byte, bool) {
+	if fetch.Done || len(fetch.Haves) == 0 {
+		return nil, false
+	}
+	remaining, err := protocol.ParseFetch(request)
+	if err != nil || len(remaining.Haves) > 0 {
+		return nil, false
+	}
+	return protocol.NegotiationReply(), true
+}
+
+// replyFile holds a response the node wrote itself, in the shape of one
+// upload-pack produced.
+func (s *Server) replyFile(reply []byte) (*responseFile, error) {
+	output, err := os.CreateTemp(s.store.Tmp, "response-")
+	if err != nil {
+		return nil, err
+	}
+	file := &responseFile{file: output, budget: s.responses, limit: s.config.MaxResponseBytes}
+	if _, err := file.Write(reply); err != nil {
+		file.Close()
+		return nil, err
+	}
+	if _, err := file.Seek(0, io.SeekStart); err != nil {
+		file.Close()
+		return nil, err
+	}
+	return file, nil
+}
+
 // generateLocal builds the request's ref view, runs upload-pack into a
 // bounded spool file and publishes the response-pack entry for cacheable
 // requests. It is the shared tail of the shared-lease and exclusive paths.
@@ -331,7 +422,7 @@ func (s *Server) generateLocal(ctx context.Context, lease *cache.Lease, scope st
 	if key != nil {
 		phase = "pack_store"
 		packStore = "SKIPPED"
-		if stored, err := lease.StorePack(key, output.Name()); err != nil {
+		if stored, err := lease.StorePack(key, snapshot, output.Name()); err != nil {
 			packStore = "FAILED"
 			logging.Logger(ctx, s.logger).LogAttrs(ctx, slog.LevelDebug, "response pack cache store failed", logging.ErrorAttrs(err)...)
 		} else if stored {
@@ -363,19 +454,26 @@ func (s *Server) serveShared(ctx context.Context, lease *cache.Lease, scope stri
 	// Haves outside the authorized roots are dropped from the request
 	// instead of failing it; the exclusive path reports what cannot be
 	// classified at all.
-	request, err := localRequest(ctx, lease, fetch, roots, data)
+	request, err := localRequest(ctx, lease, fetch, roots, snapshot, data)
 	if err != nil {
 		return nil, false, false, nil
 	}
+	if reply, ok := negotiationReply(fetch, request); ok {
+		file, err := s.replyFile(reply)
+		if err != nil {
+			return nil, false, false, err
+		}
+		return file, true, false, nil
+	}
 	if fetch.IncludeTag {
-		tags, err := tagRoots(ctx, lease, snapshot, fetch.Wants)
+		cached, missing, err := tagRoots(ctx, lease, snapshot, fetch.Wants)
 		if err != nil {
 			return nil, false, false, nil
 		}
-		roots = unique(append(roots, tags...))
-		if !lease.Complete(ctx, roots) {
+		if len(missing) > 0 {
 			return nil, false, false, nil
 		}
+		roots = unique(append(roots, cached...))
 	}
 	if key != nil {
 		// Shared readers never block each other, so identical cacheable
@@ -432,12 +530,14 @@ func (s *Server) prepareObjects(ctx context.Context, identity, site string, fetc
 	scope := s.store.Key(identity)
 	defer func() {
 		// An expected outcome of an earlier failure, not a new one.
-		deferred := errors.Is(err, errGenerationBackoff) || errors.Is(err, cache.ErrHydrationBackoff)
+		deferred := errors.Is(err, errGenerationBackoff) || errors.Is(err, cache.ErrHydrationBackoff) || errors.Is(err, cache.ErrDiskLow)
 		stage := phase
 		if errors.Is(err, errGenerationBackoff) {
 			stage = "generation_backoff"
 		} else if errors.Is(err, cache.ErrHydrationBackoff) {
 			stage = "hydration_backoff"
+		} else if errors.Is(err, cache.ErrDiskLow) {
+			stage = "disk_floor"
 		}
 		attrs := []slog.Attr{slog.String("phase", stage), slog.String("cache_key", scope),
 			slog.Int("want_count", len(fetch.Wants)), slog.Int("have_count", len(fetch.Haves)), slog.Int64("duration_ms", time.Since(started).Milliseconds())}
@@ -547,9 +647,22 @@ func (s *Server) prepareObjects(ctx context.Context, identity, site string, fetc
 		s.hydrated.Add(1)
 	}
 	phase = "haves"
-	data, err = localRequest(ctx, lease, fetch, roots, data)
+	data, err = localRequest(ctx, lease, fetch, roots, snapshot, data)
 	if err != nil {
 		return nil, "", false, err
+	}
+	if reply, ok := negotiationReply(fetch, data); ok {
+		file, err = s.replyFile(reply)
+		if err != nil {
+			return nil, "", false, err
+		}
+		s.generations.done(failure)
+		s.served(scope, site, snapshot)
+		status = "MISS"
+		if hit {
+			status = "HIT"
+		}
+		return file, status, false, nil
 	}
 	if fetch.FullFetch() {
 		phase = "sync_refs"
@@ -559,24 +672,29 @@ func (s *Server) prepareObjects(ctx context.Context, identity, site string, fetc
 	}
 	if fetch.IncludeTag {
 		phase = "tags"
-		tags, err := tagRoots(ctx, lease, snapshot, fetch.Wants)
+		cached, missing, err := tagRoots(ctx, lease, snapshot, fetch.Wants)
 		if err != nil {
 			return nil, "", false, err
 		}
-		roots = unique(append(roots, tags...))
-		fetchCtx, fetchCancel := context.WithTimeout(ctx, s.tune.Load().FetchTimeout)
-		tagHit, err := ensure(fetchCtx, lease, roots)
-		fetchCancel()
-		if err != nil {
-			return nil, "", false, err
-		}
-		if !tagHit {
-			s.hydrated.Add(1)
-			hit = false
-		}
-		if fetch.FullFetch() && !tagHit {
-			if err := lease.SyncRefs(ctx, snapshot); err != nil {
+		roots = unique(append(roots, cached...))
+		if len(missing) > 0 {
+			// Only the tag objects are fetched: their targets descend from
+			// the wants, whose closures the hydration above completed.
+			fetchCtx, fetchCancel := context.WithTimeout(ctx, s.tune.Load().FetchTimeout)
+			tagHit, err := ensure(fetchCtx, lease, missing)
+			fetchCancel()
+			if err != nil {
 				return nil, "", false, err
+			}
+			if !tagHit {
+				s.hydrated.Add(1)
+				hit = false
+			}
+			roots = unique(append(roots, missing...))
+			if fetch.FullFetch() && !tagHit {
+				if err := lease.SyncRefs(ctx, snapshot); err != nil {
+					return nil, "", false, err
+				}
 			}
 		}
 	}

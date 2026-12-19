@@ -23,9 +23,10 @@ type statusPayload struct {
 		MaxBytes      int64 `json:"max_bytes"`
 		ReservedBytes int64 `json:"reserved_bytes"`
 	} `json:"cache"`
-	Cgroup        isolationPayload `json:"cgroup"`
-	DiskFreeBytes *int64           `json:"disk_free_bytes"`
-	Totals        struct {
+	Cgroup           isolationPayload `json:"cgroup"`
+	DiskFreeBytes    *int64           `json:"disk_free_bytes"`
+	MinFreeDiskBytes int64            `json:"min_free_disk_bytes"`
+	Totals           struct {
 		LocalRequests        uint64 `json:"local_requests"`
 		PassthroughRequests  uint64 `json:"passthrough_requests"`
 		HydratedRepositories uint64 `json:"hydrated_repositories"`
@@ -90,6 +91,9 @@ func newStatusCommand() *cobra.Command {
 			disk := "unknown"
 			if payload.DiskFreeBytes != nil {
 				disk = formatBytes(*payload.DiskFreeBytes) + " free"
+			}
+			if payload.MinFreeDiskBytes > 0 {
+				disk += ", floor " + formatBytes(payload.MinFreeDiskBytes)
 			}
 			share := 0.0
 			if payload.Cache.MaxBytes > 0 {

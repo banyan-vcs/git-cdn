@@ -90,11 +90,12 @@ site prefix in multi-site mode.
 | `max_refs_bytes` | 16 MiB | Internal ls-refs response limit; a larger advertisement sends the fetch upstream |
 | `max_response_bytes` | 1 GiB | Local response spool limit; a larger response passes through and is not attempted again until its backoff passes |
 | `max_concurrent_git` | 4 | Native Git process concurrency |
-| `max_concurrent_requests` | 16 | Active Git requests, held through parsing, passthrough and response transfer |
-| `max_requests_per_second` | 64 | Instance-wide rate, with an initial burst of the same size; requests over it queue for up to one second |
+| `max_concurrent_requests` | 64 | Active Git requests, held through parsing, passthrough and response transfer |
+| `max_requests_per_second` | 256 | Instance-wide rate, with an initial burst of the same size; requests over it queue for up to five seconds, four bursts at most |
 | `max_temp_response_bytes` | 4 GiB | Total bytes in unfinished local responses, released after file deletion |
 | `max_pack_cache_bytes` | 1 GiB | Per-repository budget for verbatim response-pack reuse; `0` applies the default, a negative value disables it |
-| `write_idle_timeout` | 30s | Deadline for each write/flush and for each read of a request body; progressing transfers refresh it |
+| `min_free_disk_bytes` | 0 (off) | Free space the cache volume must keep; below it the node stops hydrating, storing response packs and rewriting packs, and passes requests upstream until space returns |
+| `write_idle_timeout` | 30s | Deadline for each write/flush — each 64 KiB slice of a stored pack that the connection sends itself included — and for each read of a request body; progressing transfers refresh it |
 | `request_timeout` | 10m | Total Git request deadline over HTTP, including input, origin access and transfer. Over SSH it is the time without traffic or local work |
 | `fetch_timeout` | 2m | Deadline for each hydration operation; a hydration that fails or runs out of time backs the repository off before the next attempt |
 | `git_timeout` | 5m | Total local deadline, including queueing, validation, hydration, and packing |
@@ -154,7 +155,7 @@ project's scaling notes.
 
 ## Request limits
 
-Each v2 command is classified for at most 4096 pkt-lines without
+Each v2 command is classified for at most 65536 pkt-lines without
 materializing a packet array. A longer command is forwarded upstream
 unparsed instead of being rejected: a default `git clone` sends one want per
 advertised ref, and repositories with more refs than that still clone, only
@@ -165,12 +166,12 @@ authorized history are dropped from the request rather than sent upstream.
 Gzip v2 requests are decoded for inspection and forwarded with their
 original compressed body; other encodings forward as-is. Canonical
 redirects within the trusted upstream base path are rewritten to the CDN.
-Git requests over the concurrency or rate limits queue for up to one
-second — Git does not retry a 503, so a short burst fails no clone — and
-return 503 with `Retry-After: 1` when capacity has not freed up by then.
-The queue holds one burst of waiting requests; requests beyond it are
-rejected at once. Health and metrics requests do not consume Git request
-slots. A client that stops sending its request body is disconnected after
+Git requests over the concurrency or rate limits queue for up to five
+seconds — Git does not retry a 503, so a burst that lasts a few seconds
+would otherwise fail clones and CI jobs — and return 503 with
+`Retry-After: 1` when capacity has not freed up by then. The queue holds
+four bursts of waiting requests; requests beyond it are rejected at once.
+Health and metrics requests do not consume Git request slots. A client that stops sending its request body is disconnected after
 `write_idle_timeout`; there is no absolute limit on how long an upload may
 take while it keeps making progress.
 
@@ -385,11 +386,12 @@ names a repository.
 | `gitcdn_cache_evictions_total`, `gitcdn_cache_evicted_bytes_total` | Repositories evicted to make room, and the bytes they held |
 | `gitcdn_repacks_total`, `gitcdn_repack_failures_total`, `gitcdn_repack_skipped_total` | Background geometric repacks: completed, failed, and completed without changing anything |
 | `gitcdn_gcs_total`, `gitcdn_gc_failures_total`, `gitcdn_gc_skipped_total` | Garbage collections, counted the same way |
+| `gitcdn_bitmaps_total`, `gitcdn_bitmap_failures_total`, `gitcdn_bitmap_skipped_total` | Reachability bitmaps written for scopes without one, counted the same way |
 | `gitcdn_reconciles_total`, `gitcdn_roots_retired_total` | Background reference reconciliations, and the pinned roots they moved into the retention grace |
 | `gitcdn_temp_response_bytes`, `gitcdn_temp_response_max_bytes` | Bytes in unfinished local responses, and the `max_temp_response_bytes` budget they draw on |
 | `gitcdn_pack_cache_bytes` | Bytes held by reusable response packs, part of the cache bytes |
 | `gitcdn_pack_cache_hits_total`, `gitcdn_pack_cache_stores_total` | Responses served from a stored pack, and packs stored for reuse |
-| `gitcdn_response_fanout_subscribers_total`, `gitcdn_response_fanout_detached_total` | Responses served from one shared read of a stored pack, and readers that fell behind it and read the file themselves |
+| `gitcdn_response_fanout_subscribers_total`, `gitcdn_response_fanout_detached_total` | Responses served from one shared read of a stored pack, and readers that fell behind it and read the file themselves; counted over TLS and SSH, where the connection cannot send the stored file itself |
 | `gitcdn_generation_flight_waits_total` | Requests that waited for an identical pack another request was generating |
 | `gitcdn_auth_probe_cache_hits_total`, `gitcdn_auth_probes_merged_total` | Authorization probes answered from the lifetime cache, and probes that joined one already in flight |
 | `gitcdn_git_memory_kills_total` | Git processes the kernel killed for the memory limit of their control group; stays at zero without control groups |
@@ -423,8 +425,10 @@ what the other figures describe:
   last hydration, GC, repack or reconciliation failed and whose retry is
   still waiting.
 - `gitcdn_pack_cache_bytes` is held by response-pack entries,
-  `gitcdn_disk_free_bytes` is the free space on the cache volume, and
-  `gitcdn_process_start_time_seconds` is when the process started.
+  `gitcdn_disk_free_bytes` is the free space on the cache volume,
+  `gitcdn_disk_floor_bytes` is the `min_free_disk_bytes` floor it is held
+  against, and `gitcdn_process_start_time_seconds` is when the process
+  started.
 
 These are counted when `/metrics` is scraped, so they are as fresh as the
 scrape. On a busy node the count holds the store lock for the pass over the

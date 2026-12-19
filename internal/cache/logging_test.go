@@ -52,8 +52,9 @@ func TestPackInvalidationLogsSizeWithoutPayloadOrPath(t *testing.T) {
 	payload := []byte("private-packet-payload")
 	key := storeTestPack(t, l, payload)
 	scope := l.entry.key
-	path := filepath.Join(s.packDir(scope), packName(key, int64(len(payload))))
+	path := filepath.Join(s.packDir(scope), testPackName(key, int64(len(payload))))
 	l.Release()
+	settlePacks(t, s)
 	require.NoError(t, os.Truncate(path, 4))
 	file, err := s.LookupPack(scope, key)
 	require.NoError(t, err)

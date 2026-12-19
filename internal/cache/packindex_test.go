@@ -2,16 +2,21 @@ package cache
 
 import (
 	"context"
+	"io"
 	"os"
 	"path/filepath"
+	"sync"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"gitlab.com/banyan-vcs/git-cdn/internal/protocol"
 )
 
 // storeTestPack publishes a source file as a response-pack entry under the
-// lease's scope and returns the entry's key bytes.
+// lease's scope and returns the entry's key bytes. It is stored for the
+// zero snapshot, like every entry of a test that does not turn snapshots.
 func storeTestPack(t *testing.T, l *Lease, payload []byte) []byte {
 	t.Helper()
 	source := filepath.Join(t.TempDir(), "source")
@@ -20,9 +25,43 @@ func storeTestPack(t *testing.T, l *Lease, payload []byte) []byte {
 	for i := range key {
 		key[i] = byte(i)
 	}
-	stored, err := l.StorePack(key, source)
+	stored, err := l.StorePack(key, protocol.Snapshot{}, source)
 	require.NoError(t, err)
 	require.True(t, stored)
+	return key
+}
+
+// testPackName is the published name of an entry storeTestPack stored.
+func testPackName(key []byte, size int64) string {
+	return packName(hexed(key), size, snapshotTag(protocol.Snapshot{}))
+}
+
+// snapshotForTip builds the snapshot of a one-ref advertisement of tip,
+// observed at the given time, the way the server builds it at parse time.
+func snapshotForTip(t *testing.T, tip string, observed time.Time) protocol.Snapshot {
+	t.Helper()
+	data := append(protocol.Encode(tip+" refs/heads/main\n"), []byte("0000")...)
+	snapshot, err := protocol.ParseRefs(data)
+	require.NoError(t, err)
+	snapshot.ObservedAt = observed
+	return snapshot
+}
+
+// storeForSnapshot publishes payload under key for snapshot and reports
+// whether a new entry was written.
+func storeForSnapshot(t *testing.T, l *Lease, key []byte, payload string, snapshot protocol.Snapshot) bool {
+	t.Helper()
+	source := filepath.Join(t.TempDir(), "source")
+	require.NoError(t, os.WriteFile(source, []byte(payload), 0600))
+	stored, err := l.StorePack(key, snapshot, source)
+	require.NoError(t, err)
+	return stored
+}
+
+// keyedKey is the response key of a test entry, unique to id.
+func keyedKey(id byte) []byte {
+	key := make([]byte, 32)
+	key[31] = id
 	return key
 }
 
@@ -62,8 +101,9 @@ func TestPackIndexSelfHealsTruncation(t *testing.T) {
 	l := testLease(t, s, "healing")
 	key := storeTestPack(t, l, []byte("full response body that will be truncated"))
 	scope := l.entry.key
-	path := filepath.Join(s.packDir(scope), packName(key, int64(len("full response body that will be truncated"))))
+	path := filepath.Join(s.packDir(scope), testPackName(key, int64(len("full response body that will be truncated"))))
 	l.Release()
+	settlePacks(t, s)
 
 	require.NoError(t, os.Truncate(path, 4))
 	file, err := s.LookupPack(scope, key)
@@ -146,13 +186,8 @@ func TestAccessStampsThrottleAndFlushAtClose(t *testing.T) {
 // storeKeyedPack publishes payload under a key that is unique to id.
 func storeKeyedPack(t *testing.T, l *Lease, id byte, payload string) []byte {
 	t.Helper()
-	source := filepath.Join(t.TempDir(), "source")
-	require.NoError(t, os.WriteFile(source, []byte(payload), 0600))
-	key := make([]byte, 32)
-	key[31] = id
-	stored, err := l.StorePack(key, source)
-	require.NoError(t, err)
-	require.True(t, stored)
+	key := keyedKey(id)
+	require.True(t, storeForSnapshot(t, l, key, payload, protocol.Snapshot{}))
 	return key
 }
 
@@ -234,6 +269,207 @@ func TestPackPruningEvictsLeastRecentlyServed(t *testing.T) {
 		require.NotNil(t, file, "a recently served entry was pruned")
 		file.Close()
 	}
+}
+
+// settlePacks waits until every entry published so far has had its flush.
+func settlePacks(t *testing.T, s *Store) {
+	t.Helper()
+	require.NotNil(t, s.flushQueue, "the store is closed")
+	done := make(chan struct{})
+	s.flushQueue <- &packFlush{store: s, done: done}
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the flush worker did not reach the entries published so far")
+	}
+}
+
+// holdPackFlushes pauses the flush worker before each job and returns what
+// resumes it.
+func holdPackFlushes(t *testing.T) (release func()) {
+	t.Helper()
+	gate := make(chan struct{})
+	previous := holdPackFlush
+	holdPackFlush = func() { <-gate }
+	var once sync.Once
+	release = func() { once.Do(func() { close(gate) }) }
+	t.Cleanup(func() {
+		release()
+		holdPackFlush = previous
+	})
+	return release
+}
+
+// pendingPacks reports whether the scope's entry for key still waits for
+// its flush.
+func pendingPack(t *testing.T, s *Store, scope string, key []byte) bool {
+	t.Helper()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.entries[scope].packs[string(hexed(key))].pending
+}
+
+// An entry serves from the moment it is published, under the staging name,
+// until a background flush has put its data on the disk and renamed it. A
+// writer's rescan keeps it under either name, and a lookup that falls on
+// either side of the rename finds it.
+func TestStoredPackServesBeforeItsFlush(t *testing.T) {
+	s := testStore(t, 1<<20)
+	s.SetPackCacheBytes(1 << 20)
+	release := holdPackFlushes(t)
+	l := testLease(t, s, "unflushed")
+	payload := []byte("published before its data reached the disk")
+	key := storeTestPack(t, l, payload)
+	scope := l.entry.key
+	published := filepath.Join(s.packDir(scope), testPackName(key, int64(len(payload))))
+	l.Release()
+
+	file, err := s.LookupPack(scope, key)
+	require.NoError(t, err)
+	require.NotNil(t, file, "an entry waiting for its flush did not serve")
+	name := file.Name()
+	got, err := io.ReadAll(file)
+	file.Close()
+	require.NoError(t, err)
+	require.Equal(t, payload, got)
+	require.Equal(t, published+stagingSuffix, name, "an unflushed entry serves under its published name")
+	require.True(t, pendingPack(t, s, scope, key))
+
+	// A writer's rescan sees the entry's file under the staging name and
+	// keeps the entry and its bytes.
+	writer := testLease(t, s, "unflushed")
+	writer.Release()
+	require.EqualValues(t, len(payload), s.Stats().Bytes, "a rescan dropped an entry waiting for its flush")
+	file, err = s.LookupPack(scope, key)
+	require.NoError(t, err)
+	require.NotNil(t, file, "a rescan lost an entry waiting for its flush")
+	file.Close()
+
+	release()
+	require.Eventually(t, func() bool {
+		_, err := os.Stat(published)
+		return err == nil && !pendingPack(t, s, scope, key)
+	}, 5*time.Second, 5*time.Millisecond, "the flush never renamed the entry into place")
+	_, err = os.Stat(published + stagingSuffix)
+	require.True(t, os.IsNotExist(err), "the staging name outlived the flush")
+	file, err = s.LookupPack(scope, key)
+	require.NoError(t, err)
+	require.NotNil(t, file)
+	require.Equal(t, published, file.Name(), "a flushed entry still serves under its staging name")
+	file.Close()
+}
+
+// A flush that fails leaves the entry as it was: published, under the
+// staging name, serving, and not trusted by the next start.
+func TestAFailedFlushLeavesTheEntryServing(t *testing.T) {
+	s := testStore(t, 1<<20)
+	s.SetPackCacheBytes(1 << 20)
+	previous := flushPackFile
+	flushPackFile = func(string) (os.FileInfo, error) { return nil, syscall.EIO }
+	t.Cleanup(func() { flushPackFile = previous })
+	l := testLease(t, s, "flush-fails")
+	payload := []byte("whose flush fails")
+	key := storeTestPack(t, l, payload)
+	scope := l.entry.key
+	settlePacks(t, s)
+	l.Release()
+
+	require.True(t, pendingPack(t, s, scope, key))
+	file, err := s.LookupPack(scope, key)
+	require.NoError(t, err)
+	require.NotNil(t, file, "an entry whose flush failed stopped serving")
+	require.Equal(t, stagingSuffix, filepath.Ext(file.Name()))
+	file.Close()
+	require.EqualValues(t, len(payload), s.Stats().Bytes)
+}
+
+// An entry the previous process published but never flushed is gone after
+// a restart: its bytes may never have reached the disk.
+func TestRestartSweepsEntriesNeverFlushed(t *testing.T) {
+	root := t.TempDir()
+	s, err := Open(root, nil, 1<<20)
+	require.NoError(t, err)
+	key := make([]byte, 32)
+	key[31] = 7
+	packDir := filepath.Join(root, "repos", s.Key("a"), "packcache")
+	require.NoError(t, os.MkdirAll(packDir, 0700))
+	require.NoError(t, os.WriteFile(filepath.Join(packDir, hexed(key)+"-4"+stagingSuffix), []byte("pack"), 0600))
+	require.NoError(t, s.Close())
+
+	s, err = Open(root, nil, 1<<20)
+	require.NoError(t, err)
+	defer s.Close()
+	s.SetPackCacheBytes(1 << 20)
+	_, err = os.Stat(filepath.Join(packDir, hexed(key)+"-4"+stagingSuffix))
+	require.True(t, os.IsNotExist(err), "an entry that was never flushed survived the restart")
+	file, err := s.LookupPack(s.Key("a"), key)
+	require.NoError(t, err)
+	require.Nil(t, file)
+}
+
+// Pruning judges an entry waiting for its flush like any other, and takes
+// its file under the staging name.
+func TestPruningEvictsAnEntryAwaitingItsFlush(t *testing.T) {
+	s := testStore(t, 1<<20)
+	s.SetPackCacheBytes(1 << 20)
+	release := holdPackFlushes(t)
+	l := testLease(t, s, "pruned")
+	scope := l.entry.key
+	first := storeKeyedPack(t, l, 1, "first response body")
+	s.SetPackCacheBytes(int64(len("first response body")+len("second")) - 1)
+	second := storeKeyedPack(t, l, 2, "second")
+	l.Release()
+
+	entries, err := os.ReadDir(s.packDir(scope))
+	require.NoError(t, err)
+	require.Len(t, entries, 1, "pruning did not bring the directory within its budget")
+	file, err := s.LookupPack(scope, first)
+	require.NoError(t, err)
+	require.Nil(t, file, "an entry waiting for its flush survived pruning")
+	require.EqualValues(t, len("second"), s.Stats().Bytes, "pruning left the evicted bytes charged")
+
+	release()
+	published := filepath.Join(s.packDir(scope), testPackName(second, int64(len("second"))))
+	require.Eventually(t, func() bool {
+		_, err := os.Stat(published)
+		return err == nil && !pendingPack(t, s, scope, second)
+	}, 5*time.Second, 5*time.Millisecond)
+	file, err = s.LookupPack(scope, second)
+	require.NoError(t, err)
+	require.NotNil(t, file)
+	file.Close()
+}
+
+// A lookup that finds its entry's file gone forgets the generation it
+// read, not a newer one published under the same key in the meantime: the
+// newer one keeps its file and its bytes stay charged.
+func TestForgettingAPackSparesANewerGeneration(t *testing.T) {
+	s := testStore(t, 1<<20)
+	l := testLease(t, s, "generations")
+	scope := l.entry.key
+	charge := func(size int64) {
+		s.mu.Lock()
+		s.chargePack(l.entry, "abcd", size, "", false, time.Now())
+		s.mu.Unlock()
+	}
+	s.mu.Lock()
+	base := s.usedBytes
+	s.mu.Unlock()
+	charge(100)
+	charge(120)
+	s.forgetPack(scope, "abcd", 100)
+	s.mu.Lock()
+	kept, indexed := s.usedBytes, l.entry.packs["abcd"] != nil
+	s.mu.Unlock()
+	require.True(t, indexed, "a lookup of the older generation forgot the newer one")
+	require.EqualValues(t, base+120, kept)
+
+	s.forgetPack(scope, "abcd", 120)
+	s.mu.Lock()
+	refunded, indexed := s.usedBytes, l.entry.packs["abcd"] != nil
+	s.mu.Unlock()
+	require.False(t, indexed)
+	require.EqualValues(t, base, refunded, "the forgotten generation kept its bytes charged")
 }
 
 func hexed(key []byte) string {

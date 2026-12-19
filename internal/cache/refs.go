@@ -190,6 +190,7 @@ func (l *Lease) SyncRefs(ctx context.Context, snapshot protocol.Snapshot) (err e
 	if updates.Len() == 0 && oldHead == head && !retentionChanged {
 		l.entry.refsObservedAt = snapshot.ObservedAt
 		l.recordReconcile(snapshot, retired)
+		l.retireSupersededPacks()
 		return nil
 	}
 	if updates.Len() > 0 || oldHead != head {
@@ -230,8 +231,19 @@ func (l *Lease) SyncRefs(ctx context.Context, snapshot protocol.Snapshot) (err e
 	}
 	l.entry.refsObservedAt = snapshot.ObservedAt
 	l.recordReconcile(snapshot, retired)
+	l.retireSupersededPacks()
 	changed = true
 	return nil
+}
+
+// retireSupersededPacks drops the response packs of snapshots older than
+// the two the scope has seen last. Reconciliation runs when the scope is
+// idle, which is the only chance for a repository that keeps serving warm
+// hits and stores nothing new.
+func (l *Lease) retireSupersededPacks() {
+	l.entry.packMu.Lock()
+	defer l.entry.packMu.Unlock()
+	l.dropSupersededPacks(l.packDir(), "")
 }
 
 // recordReconcile marks the snapshot as applied for trigger debouncing and
@@ -239,6 +251,7 @@ func (l *Lease) SyncRefs(ctx context.Context, snapshot protocol.Snapshot) (err e
 // finished its ref transaction; this takes the store lock briefly.
 func (l *Lease) recordReconcile(snapshot protocol.Snapshot, retired int) {
 	l.store.mu.Lock()
+	l.store.observeSnapshotLocked(l.entry, snapshot)
 	l.entry.reconcileFP = snapshot.Fingerprint()
 	l.entry.hydrateSince = 0
 	l.entry.reconcile.Reset()

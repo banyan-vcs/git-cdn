@@ -28,9 +28,14 @@ type Store struct {
 	usedBytes     int64
 	reservedBytes int64
 	packCache     atomic.Int64
-	evictions     uint64
-	evictedBytes  uint64
-	evicted       uint64
+	// minFreeDisk is the free space the cache volume must keep, zero for
+	// none; diskLowState remembers whether the last check found the volume
+	// below it, so that each transition is logged once.
+	minFreeDisk  atomic.Int64
+	diskLowState atomic.Bool
+	evictions    uint64
+	evictedBytes uint64
+	evicted      uint64
 	// trash lists evicted repository directories moved under Tmp for
 	// deletion outside mu; cleaning marks the background cleaner running.
 	trash    []string
@@ -39,13 +44,17 @@ type Store struct {
 	hydrationBackoffs Backoffs
 	// siteRequests counts the fetches served per site since the process
 	// started; the scopes themselves are counted through their entries.
-	siteRequests  map[string]int64
-	outbound      Outbound
-	repack        RepackOptions
-	repackQueue   chan string
-	maintenance   context.Context
-	cancel        context.CancelFunc
-	workers       sync.WaitGroup
+	siteRequests map[string]int64
+	outbound     Outbound
+	repack       RepackOptions
+	repackQueue  chan string
+	maintenance  context.Context
+	cancel       context.CancelFunc
+	workers      sync.WaitGroup
+	// flushQueue carries published response packs to the flush that makes
+	// their data durable; flushDone is closed once that worker has exited.
+	flushQueue    chan *packFlush
+	flushDone     chan struct{}
 	closeOnce     sync.Once
 	closeErr      error
 	closed        bool
@@ -55,6 +64,9 @@ type Store struct {
 	gcs           uint64
 	gcFailed      uint64
 	gcSkipped     uint64
+	bitmaps       uint64
+	bitmapFailed  uint64
+	bitmapSkipped uint64
 	reconciles    uint64
 	rootsRetired  uint64
 }
@@ -123,12 +135,15 @@ func Open(root string, git *nativegit.Runner, maxBytes int64, options ...RepackO
 	s.scheduleTrashClean()
 	git.Logger().Info("cache store opened", "cache_bytes", s.usedBytes, "max_cache_bytes", s.maxBytes.Load(), "repository_count", len(s.entries),
 		"eviction_count", s.evictions, "evicted_bytes", s.evictedBytes)
+	s.flushQueue = make(chan *packFlush, packFlushQueue)
+	s.flushDone = make(chan struct{})
+	go s.flushPacks()
 	if git != nil {
 		s.maintenance, s.cancel = context.WithCancel(context.Background())
 		s.repackQueue = make(chan string, 64)
 		s.workers.Add(1)
 		for _, e := range s.entries {
-			s.queueRepackLocked(e)
+			s.queueRepackLocked(e, true)
 		}
 		go s.maintain()
 	}
@@ -149,6 +164,12 @@ func (s *Store) Close() error {
 		// goroutine: their git children are killed by the cancel above and
 		// waited for, so no writes land in the cache directory afterwards.
 		s.workers.Wait()
+		// Published response packs still waiting for their flush are made
+		// durable before the directory lock goes: a clean shutdown keeps them.
+		if s.flushQueue != nil {
+			close(s.flushQueue)
+			<-s.flushDone
+		}
 		// Persist suppressed recency stamps so a clean shutdown leaves the
 		// true last-touch ordering for the next start.
 		type stamp struct {
@@ -297,13 +318,16 @@ var ReconcileIdleWait = 2 * time.Second
 // request preempted finds that request's snapshot and never reapplies the
 // older one it was started for.
 func (s *Store) Reconcile(key string, snapshot protocol.Snapshot) {
-	if s.Git == nil || s.maintenance == nil {
-		return
-	}
 	fp := snapshot.Fingerprint()
 	s.mu.Lock()
 	e := s.entries[key]
-	if e == nil || e.size == 0 || s.closed {
+	// Whichever way the gates below fall, the scope has seen this snapshot:
+	// a warm hit alone can be what tells that the response packs of an
+	// older one are superseded.
+	if e != nil {
+		s.observeSnapshotLocked(e, snapshot)
+	}
+	if e == nil || e.size == 0 || s.closed || s.Git == nil || s.maintenance == nil {
 		s.mu.Unlock()
 		return
 	}
@@ -533,7 +557,7 @@ func (l *Lease) release(foreground bool) {
 		_ = os.Remove(filepath.Dir(l.Dir))
 	}
 	if foreground && e.users == 0 && s.entries[e.key] == e {
-		s.queueRepackLocked(e)
+		s.queueRepackLocked(e, false)
 	}
 	s.mu.Unlock()
 	s.flushAccess(filepath.Dir(l.Dir), now, flush)

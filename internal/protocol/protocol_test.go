@@ -63,6 +63,12 @@ func TestPartialDirectivesAreLocalButNotFullFetches(t *testing.T) {
 	}
 }
 
+// The acknowledgment round that answers haves none of which the cache
+// holds is framed as upload-pack frames a round with nothing in common.
+func TestNegotiationReplyIsANAKRound(t *testing.T) {
+	require.Equal(t, append(Encode("acknowledgments\n"), append(Encode("NAK\n"), "0000"...)...), NegotiationReply())
+}
+
 func TestFullFetchOnlyReconcilesCompleteInitialRequests(t *testing.T) {
 	oid := strings.Repeat("a", 40)
 	for _, test := range []struct {
@@ -171,7 +177,7 @@ func TestFetchPacketAndObjectCountsAreBounded(t *testing.T) {
 	for _, test := range []struct {
 		field string
 		count int
-	}{{"want " + strings.Repeat("a", 40), 5000}, {"have " + strings.Repeat("a", 40), 5000}} {
+	}{{"want " + strings.Repeat("a", 40), MaxCommandPackets}, {"have " + strings.Repeat("a", 40), MaxCommandPackets}} {
 		lines := make([]string, test.count)
 		for i := range lines {
 			lines[i] = test.field
@@ -185,8 +191,8 @@ func TestFetchPacketAndObjectCountsAreBounded(t *testing.T) {
 		field string
 		count int
 	}{
-		{"want " + strings.Repeat("a", 40), 4000},
-		{"have " + strings.Repeat("a", 40), 4000},
+		{"want " + strings.Repeat("a", 40), MaxCommandPackets - 4},
+		{"have " + strings.Repeat("a", 40), MaxCommandPackets - 4},
 	} {
 		lines := make([]string, test.count)
 		for i := range lines {

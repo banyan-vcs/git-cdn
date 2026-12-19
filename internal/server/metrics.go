@@ -39,6 +39,9 @@ func (s *Server) writeMetrics(w io.Writer) {
 	gauge("gitcdn_gcs_total", stats.GCs)
 	gauge("gitcdn_gc_failures_total", stats.GCFailed)
 	gauge("gitcdn_gc_skipped_total", stats.GCSkipped)
+	gauge("gitcdn_bitmaps_total", stats.Bitmaps)
+	gauge("gitcdn_bitmap_failures_total", stats.BitmapFailed)
+	gauge("gitcdn_bitmap_skipped_total", stats.BitmapSkipped)
 	gauge("gitcdn_reconciles_total", stats.Reconciles)
 	gauge("gitcdn_roots_retired_total", stats.RootsRetired)
 	gauge("gitcdn_active_requests", s.ActiveRequests())
@@ -63,6 +66,7 @@ func (s *Server) writeMetrics(w io.Writer) {
 	if free, err := s.store.DiskFree(); err == nil {
 		gauge("gitcdn_disk_free_bytes", free)
 	}
+	gauge("gitcdn_disk_floor_bytes", s.store.MinFreeDiskBytes())
 	gauge("gitcdn_repositories", overview.Repositories)
 	gauge("gitcdn_repository_bytes_largest", overview.Largest)
 	labeled("gitcdn_repository_bytes_quantile", "quantile", "0.5", overview.Median)

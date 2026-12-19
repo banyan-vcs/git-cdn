@@ -42,6 +42,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	finish := func() {}
 	authCacheStatus := "NONE"
 	r = r.WithContext(logging.WithLogger(r.Context(), s.logger.With("transport", "http", "method", r.Method)))
+	// On a plain listener the connection sends a stored pack itself.
+	if s.zeroCopy {
+		r = r.WithContext(withDirectResponse(r.Context()))
+	}
 	defer func() {
 		defer func() { finish() }()
 		recovered := recover()
@@ -229,6 +233,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.proxy(w, r, rt, "local-unavailable")
 		return
 	}
+	// The response is the node's own from here on. The request's bytes are
+	// not read again, and a transfer to a slow client would hold them —
+	// up to twice the request limit each — for as long as it lasts.
+	r.Body, r.GetBody = http.NoBody, nil
+	raw, data = nil, nil
 	w.Header().Set("Content-Type", "application/x-git-upload-pack-result")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-GitCDN-Cache-Status", status)
@@ -248,7 +257,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Length", strconv.FormatInt(info.Size(), 10))
 	s.local.Add(1)
-	if _, err := io.Copy(w, file); err != nil {
+	if _, err := file.send(output); err != nil {
 		logging.Logger(r.Context(), s.logger).LogAttrs(r.Context(), slog.LevelDebug, "client transfer interrupted", logging.ErrorAttrs(err)...)
 	}
 }

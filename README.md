@@ -34,7 +34,7 @@ response spool. Everything else is forwarded untouched.
 | Discovery and ls-refs | Live upstream forwarding, capabilities and refs preserved |
 | v2 fetch, wants are fresh tip / tag / peeled OIDs | Local: authorize → verify → hydrate → upload-pack |
 | v2 fetch with `deepen` or `filter` | Local, same path; the directives are part of the request |
-| Have negotiation | Haves naming cached commits inside the authorized history are used; the others are dropped from the request |
+| Have negotiation | Haves naming cached commits inside the authorized history, or an object advertised to the client, are used; the others are dropped from the request |
 | want-ref, SHA-256, v0/v1, unknown extensions | Forward upstream |
 | Push (receive-pack), Git LFS endpoints | Forward upstream, uncached |
 
@@ -127,7 +127,7 @@ go test -race ./...
 go vet ./...
 ```
 
-303 test functions across 58 files plus a fuzz target; CI runs
+346 test functions across 64 files plus a fuzz target; CI runs
 `go test -race` on Linux and macOS against an authenticated
 `git http-backend` with standard Git clients ([docs/testing.md](docs/testing.md)).
 

@@ -70,6 +70,10 @@ type Server struct {
 	fanoutSubs     atomic.Uint64
 	fanoutDetached atomic.Uint64
 	flightWaits    atomic.Uint64
+	// zeroCopy is set for a listener without TLS: a stored response is then
+	// a file the connection sends itself, and needs no broadcast. TLS
+	// settings only change with a restart, so it is read without locking.
+	zeroCopy bool
 }
 
 // originPools is the pair of transports towards the origins: one for
@@ -170,6 +174,7 @@ func New(c config.Config, logger *slog.Logger) (*Server, error) {
 	// service's own connections do.
 	store.SetOutbound(cache.Outbound{Proxy: c.UpstreamProxy, CAFile: c.UpstreamCAFile})
 	store.SetPackCacheBytes(c.MaxPackCacheBytes)
+	store.SetMinFreeDiskBytes(c.MinFreeDiskBytes)
 	tune := newTuning(c)
 	headerTimeout := max(responseHeaderFloor, tune.AuthTimeout)
 	transport, err := outboundTransport(c, c.MaxConcurrentRequests, headerTimeout)
@@ -197,6 +202,7 @@ func New(c config.Config, logger *slog.Logger) (*Server, error) {
 		streams += c.SSH.MaxConnections * sshSessionsPerConnection
 	}
 	s.fanouts.init(streams)
+	s.zeroCopy = c.TLSCert == ""
 	s.generations.init()
 	// A soft memory limit makes the collector work harder as the heap
 	// approaches it instead of growing into an out-of-memory kill. It

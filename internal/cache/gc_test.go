@@ -144,6 +144,18 @@ func TestGCBudgetFailurePreservesObjectsAndGracePins(t *testing.T) {
 	require.Zero(t, s.Stats().ReservedBytes)
 }
 
+// A collection adds a reachability bitmap and a reverse index beside the
+// new pack. On a history of many small commits those two alone outweigh the
+// mebibyte that used to bound a rewrite, so the first collection of a large
+// scope was cancelled every time. The numbers are that scope's: 200,000
+// commits, a pack no repack makes smaller.
+func TestRewriteHeadroomCoversWhatACollectionAdds(t *testing.T) {
+	const objectBytes, indexBytes int64 = 206_591_046, 16_801_128
+	const bitmap, reverseIndex int64 = 2_528_180, 2_400_060
+	require.Equal(t, int64(1<<20), rewriteHeadroom(0, 0), "a small scope takes the floor")
+	require.GreaterOrEqual(t, rewriteHeadroom(objectBytes, indexBytes), bitmap+reverseIndex)
+}
+
 func TestGCRecoversGracePinFromTimestampJournal(t *testing.T) {
 	s, l, roots := populatedLease(t, 32)
 	defer l.Release()

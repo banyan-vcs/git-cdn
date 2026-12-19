@@ -116,6 +116,49 @@ func (l *Lease) commitsOutside(ctx context.Context, commits, roots []string) (ma
 	return left, nil
 }
 
+// TagChains reports which of the tags the scope can hand to upload-pack
+// whole: the tag object is present and peels to the commit the snapshot
+// names. A target under the fetched history needs nothing more — its
+// closure is that history's — so the chain of tag objects is all that is
+// asked about, and one batched query answers for every tag.
+func (l *Lease) TagChains(ctx context.Context, tags []protocol.Ref) (map[string]bool, error) {
+	if len(tags) == 0 {
+		return nil, nil
+	}
+	ctx = l.scope(ctx)
+	var in strings.Builder
+	for _, ref := range tags {
+		in.WriteString(ref.OID)
+		in.WriteString("\n")
+		in.WriteString(ref.OID)
+		in.WriteString("^{}\n")
+	}
+	output, err := l.store.Git.Output(ctx, l.Dir, in.String(), "cat-file", "--batch-check=%(objectname) %(objecttype)")
+	if err != nil {
+		return nil, err
+	}
+	lines := strings.Split(strings.TrimSpace(string(output)), "\n")
+	if len(lines) != 2*len(tags) {
+		return nil, fmt.Errorf("invalid cached object response")
+	}
+	served := make(map[string]bool, len(tags))
+	for i, ref := range tags {
+		object := strings.Fields(lines[2*i])
+		peeled := strings.Fields(lines[2*i+1])
+		if len(object) != 2 || len(peeled) != 2 {
+			return nil, fmt.Errorf("invalid cached object response")
+		}
+		target := ref.OID
+		if ref.Peeled != "" {
+			target = ref.Peeled
+		}
+		if object[0] == ref.OID && peeled[0] == target && peeled[1] == "commit" {
+			served[ref.OID] = true
+		}
+	}
+	return served, nil
+}
+
 func uniqueOIDs(values []string) []string {
 	if len(values) < 2 {
 		return values

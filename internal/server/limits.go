@@ -11,21 +11,30 @@ import (
 	"time"
 )
 
-// admissionWait bounds how long a request queues for a slot or a rate
-// token. Git does not retry a 503, so a burst that is over the limits for
-// a fraction of a second would otherwise fail clones and CI jobs; the
-// waiting room holds one burst, which the rate can serve within the wait.
-const admissionWait = time.Second
+// Admission queues a request briefly instead of rejecting it. Git does not
+// retry a 503, so a burst over the limits would otherwise fail clones and
+// CI jobs. The waiting room holds admissionBursts bursts of the rate, and
+// admissionWait covers their drain with a second to spare: the last of a
+// full room is admitted. A request beyond the room is rejected at once
+// instead of piling up connections.
+const (
+	admissionWait   = 5 * time.Second
+	admissionBursts = 4
+	// admissionSlack lands a token-bound waiter's wake just after the
+	// token has accrued, so it does not wake a second time for it.
+	admissionSlack = 5 * time.Millisecond
+)
 
 type requestLimiter struct {
 	slots chan struct{}
-	// queue is the waiting room: at most one burst waits, and requests
-	// beyond it are rejected at once instead of piling up connections.
-	queue   chan struct{}
-	mu      sync.Mutex
-	tokens  float64
-	rate    int
-	updated time.Time
+	// queue is the waiting room. entered and left count the requests
+	// that have joined it and left it, which tells a waiter its place.
+	queue         chan struct{}
+	mu            sync.Mutex
+	tokens        float64
+	rate          int
+	updated       time.Time
+	entered, left int
 	// changed is closed and recreated on every release, waking waiters
 	// that queue for a slot.
 	changed chan struct{}
@@ -33,7 +42,7 @@ type requestLimiter struct {
 }
 
 func newRequestLimiter(concurrency, rate int) *requestLimiter {
-	return &requestLimiter{slots: make(chan struct{}, concurrency), queue: make(chan struct{}, rate), tokens: float64(rate), rate: rate, updated: time.Now(), changed: make(chan struct{}), wait: admissionWait}
+	return &requestLimiter{slots: make(chan struct{}, concurrency), queue: make(chan struct{}, rate*admissionBursts), tokens: float64(rate), rate: rate, updated: time.Now(), changed: make(chan struct{}), wait: admissionWait}
 }
 
 // takeAcquire admits a request at once when both a token and a slot are free.
@@ -67,12 +76,25 @@ func (l *requestLimiter) acquire(ctx context.Context) bool {
 	if l.tryAcquire(now) {
 		return true
 	}
+	l.mu.Lock()
+	l.entered++
+	joined := false
 	select {
 	case l.queue <- struct{}{}:
-		defer func() { <-l.queue }()
+		joined = true
 	default:
+		l.left++
+	}
+	l.mu.Unlock()
+	if !joined {
 		return false
 	}
+	defer func() {
+		<-l.queue
+		l.mu.Lock()
+		l.left++
+		l.mu.Unlock()
+	}()
 	deadline := now.Add(l.wait)
 	for {
 		now = time.Now()
@@ -83,15 +105,20 @@ func (l *requestLimiter) acquire(ctx context.Context) bool {
 			return false
 		}
 		l.mu.Lock()
-		changed := l.changed
+		var changed <-chan struct{}
 		var wake <-chan time.Time
-		// Token-bound: wake when the next token has accrued. Slot-bound:
-		// only a release changes anything.
 		if l.tokens < 1 {
-			delay := time.Duration((1 - l.tokens) / float64(l.rate) * float64(time.Second))
-			timer := time.NewTimer(min(delay, time.Until(deadline)))
+			// Token-bound: wake when a token is this request's turn,
+			// after the requests ahead of it have taken theirs. A slot
+			// changing hands would not admit it, and waking every
+			// waiter for every token would cost more than serving them.
+			owed := max(0, float64(l.entered-l.left)-l.tokens)
+			timer := time.NewTimer(min(time.Duration(owed/float64(l.rate)*float64(time.Second))+admissionSlack, time.Until(deadline)))
 			wake = timer.C
 			defer timer.Stop()
+		} else {
+			// Slot-bound: only a release changes anything.
+			changed = l.changed
 		}
 		l.mu.Unlock()
 		select {
@@ -162,9 +189,12 @@ func (b *responseBudget) setLimit(limit int64) {
 }
 
 type responseFile struct {
-	file    *os.File
-	stream  *fanoutSub // optional: broadcast subscription instead of a private file
-	size    int64      // entry size when stream is set
+	file   *os.File
+	stream *fanoutSub // optional: broadcast subscription instead of a private file
+	// direct is set on a complete stored file the client's connection can
+	// send itself; see send.
+	direct  bool
+	size    int64 // entry size when stream is set
 	budget  *responseBudget
 	limit   int64
 	bytes   int64
@@ -305,6 +335,68 @@ func (w *idleResponseWriter) Write(p []byte) (int, error) {
 		w.writeErr = err
 	}
 	return n, err
+}
+
+// writerOnly strips ReadFrom, so that a copy goes through Write and its
+// deadline and byte count.
+type writerOnly struct {
+	io.Writer
+}
+
+// sendStream is how much of a stored response goes out per call. The write
+// deadline is refreshed before each one, so a call's bytes have to leave
+// for the client within the idle timeout: 64 KiB keeps every client faster
+// than 2 KiB/s on the default 30 seconds.
+const sendStream = 64 << 10
+
+// sliceWriter hands one slice of a stored response to the response writer's
+// own ReadFrom, after bounding the wait as Write does. On a plain listener
+// the connection takes the slice from the file itself — sendfile, through
+// no buffer of this process. A response writer without that path, an
+// HTTP/2 stream, gets the slice copied through Write. It is a type of its
+// own so that only send reaches it: a passthrough body copied to the
+// response writer keeps one deadline per write, as before.
+type sliceWriter struct {
+	output *idleResponseWriter
+}
+
+// Write is what makes sliceWriter an io.Writer for io.Copy; the slices
+// reach the client through ReadFrom.
+func (s sliceWriter) Write(p []byte) (int, error) { return s.output.Write(p) }
+
+func (s sliceWriter) ReadFrom(src io.Reader) (int64, error) {
+	w := s.output
+	if err := w.refreshWriteDeadline(); err != nil {
+		return 0, err
+	}
+	w.status.CompareAndSwap(0, http.StatusOK)
+	reader, ok := w.ResponseWriter.(io.ReaderFrom)
+	if !ok {
+		return io.Copy(writerOnly{w}, src)
+	}
+	n, err := reader.ReadFrom(src)
+	w.bytes.Add(n)
+	if err != nil && err != io.EOF && w.writeErr == nil {
+		w.writeErr = err
+	}
+	return n, err
+}
+
+// send streams the response to the client. A stored file marked direct goes
+// out in slices through the connection's own path; everything else — a
+// broadcast subscription, a file on a TLS listener — is copied as before.
+func (f *responseFile) send(w *idleResponseWriter) (int64, error) {
+	if !f.direct || f.file == nil {
+		return io.Copy(writerOnly{w}, f)
+	}
+	var total int64
+	for {
+		n, err := io.Copy(sliceWriter{w}, io.LimitReader(f.file, sendStream))
+		total += n
+		if err != nil || n < sendStream {
+			return total, err
+		}
+	}
 }
 
 // interrupted reports why a passthrough transfer was aborted after its
