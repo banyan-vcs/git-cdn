@@ -219,6 +219,18 @@ func (l *Lease) Collect(ctx context.Context) (bool, error) {
 	return l.rewrite(ctx, true, time.Now())
 }
 
+// rewriteHeadroom is what a rewrite may add to the object directory beyond
+// the bytes already there. A collection writes a reachability bitmap beside
+// the new pack, about a sixth of what the pack indexes weigh, and its pack
+// comes out a little larger or smaller than the one it replaces; a geometric
+// repack adds nothing beyond the merged pack. The margin is a sixteenth of
+// the object bytes plus half the index bytes, with a floor for small scopes.
+// A fixed mebibyte failed every collection of a large scope, whose bitmap
+// alone outgrew it.
+func rewriteHeadroom(objectBytes, indexBytes int64) int64 {
+	return max(objectBytes/16+indexBytes/2, 1<<20)
+}
+
 func (l *Lease) rewrite(ctx context.Context, collect bool, now time.Time) (bool, error) {
 	ctx = l.scope(ctx)
 	if err := ctx.Err(); err != nil {
@@ -240,11 +252,17 @@ func (l *Lease) rewrite(ctx context.Context, collect bool, now time.Time) (bool,
 	if err != nil {
 		return false, err
 	}
+	var indexBytes int64
+	for _, file := range oldFiles {
+		if info, err := file.Info(); err == nil && strings.HasSuffix(file.Name(), ".idx") {
+			indexBytes += info.Size()
+		}
+	}
 	// The ceiling and the scope's size are read under the store lock: a
 	// reload moves one, a forgotten pack index the other. reserve admits
 	// the budget again.
 	l.store.mu.Lock()
-	budget := min(objectBytes+(1<<20), l.store.maxBytes.Load()-l.entry.size)
+	budget := min(objectBytes+rewriteHeadroom(objectBytes, indexBytes), l.store.maxBytes.Load()-l.entry.size)
 	l.store.mu.Unlock()
 	if budget <= 0 {
 		return false, nil
