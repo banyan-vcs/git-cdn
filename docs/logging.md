@@ -12,9 +12,11 @@ The command writes structured JSON to stderr. INFO is the default; use `--log-le
 | `upstream passthrough sent again` | DEBUG | error_kind; the origin's connection failed before an answer, and a request whose body the node holds was sent once more |
 | `cache hydration started` / `cache objects hydrated` | INFO | cache_key, root_count, phase, duration_ms |
 | `cache hydration deferred by backoff` | DEBUG | cache_key, root_count, phase, backoff_ms |
+| `cache hydration deferred below the disk floor` | DEBUG | cache_key, root_count, phase, duration_ms; `min_free_disk_bytes` is not met, nothing ran and nothing backs off |
+| `cache disk below floor` / `cache disk above floor` | WARN / INFO, once per transition | free_bytes, min_free_disk_bytes |
 | `cache objects reused` / `repository lease acquired` | DEBUG | cache_key, root_count or queue_wait_ms |
 | `local fetch prepared` | INFO | cache_key, want_count, have_count, cache_status, pack_cache_hit, response_bytes, duration_ms |
-| `local fetch preparation deferred` | DEBUG | phase (hydration_backoff or generation_backoff), cache_key, want_count, have_count, duration_ms |
+| `local fetch preparation deferred` | DEBUG | phase (hydration_backoff, generation_backoff or disk_floor), cache_key, want_count, have_count, duration_ms |
 | `local pack generated` | INFO | cache_key, response_bytes, duration_ms, pack_store_result (STORED/SKIPPED/FAILED/DISABLED) |
 | `authorization probe completed` | DEBUG | probe_result (LIVE/MERGED/HIT), auth_cache_ttl_ms, ref_count, duration_ms, status for relayed responses |
 | `response pack generation wait completed` / `canceled` / `retried` | DEBUG | cache_key, queue_wait_ms, safe error fields or retry reason |

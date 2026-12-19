@@ -27,6 +27,20 @@ func loadYAML(t *testing.T, body string) (Config, error) {
 	return Load(path)
 }
 
+// The free-space floor is off unless it is configured, and a negative one
+// is a configuration error rather than a silent clamp.
+func TestMinFreeDiskBytesIsOffUnlessConfigured(t *testing.T) {
+	const valid = "upstream:\n  url: https://gitlab.com\n"
+	c, err := loadYAML(t, valid)
+	require.NoError(t, err)
+	require.Zero(t, c.MinFreeDiskBytes)
+	c, err = loadYAML(t, valid+"min_free_disk_bytes: 1073741824\n")
+	require.NoError(t, err)
+	require.EqualValues(t, 1<<30, c.MinFreeDiskBytes)
+	_, err = loadYAML(t, valid+"min_free_disk_bytes: -1\n")
+	require.ErrorContains(t, err, "min_free_disk_bytes must not be negative")
+}
+
 func TestYAMLModeLoadingAndDefaults(t *testing.T) {
 	home, err := os.UserHomeDir()
 	require.NoError(t, err)

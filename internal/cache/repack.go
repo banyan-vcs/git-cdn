@@ -76,14 +76,27 @@ func (s *Store) maintain() {
 		case <-s.maintenance.Done():
 			return
 		case <-ticker.C:
+			// A rewrite needs room for a second copy of its objects, so a
+			// volume at its free-space floor queues nothing and runs nothing.
+			low := s.diskLow()
 			s.mu.Lock()
-			for _, e := range s.entries {
-				if e.size > 0 {
-					s.queueRepackLocked(e)
+			if !low {
+				for _, e := range s.entries {
+					if e.size > 0 {
+						s.queueRepackLocked(e)
+					}
 				}
 			}
 			s.mu.Unlock()
 		case key := <-s.repackQueue:
+			if s.diskLow() {
+				s.mu.Lock()
+				if e := s.entries[key]; e != nil {
+					e.repackPending = false
+				}
+				s.mu.Unlock()
+				continue
+			}
 			s.mu.Lock()
 			e := s.entries[key]
 			if e == nil {
