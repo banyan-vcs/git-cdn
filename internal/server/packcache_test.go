@@ -79,6 +79,40 @@ func TestPackCacheKeyFollowsSnapshot(t *testing.T) {
 	require.EqualValues(t, 0, s.packHits.Load())
 }
 
+// A push turns the snapshot, so the response stored before it has no
+// caller left. The repository keeps the entries of the two newest
+// snapshots: a third push drops the first one's and leaves the newest
+// serving.
+func TestPackCacheKeepsTheTwoNewestSnapshots(t *testing.T) {
+	f := newFixture(t)
+	s, h := newCDN(t, f, nil)
+	dir := filepath.Join(s.store.Root, "repos", s.store.Key(f.origin.URL+"/root/Group/Repo.git:sha1"), "packcache")
+	entries := func() int {
+		files, err := os.ReadDir(dir)
+		require.NoError(t, err)
+		return len(files)
+	}
+	fetch := func() string {
+		r := postFetch(t, h.URL, "/gitlab/Group/Repo.git/git-upload-pack", fetchBody(f.tip), testAuthorization, nil)
+		responseBody(t, r)
+		return r.Header.Get("X-GitCDN-Pack-Cache")
+	}
+	push := func(content string) {
+		f.commit(t, content)
+		testGit(t, f.work, "push", "--quiet", f.repo, "main")
+	}
+
+	require.EqualValues(t, "MISS", fetch())
+	require.Equal(t, 1, entries())
+	push("second")
+	require.EqualValues(t, "MISS", fetch())
+	require.Equal(t, 2, entries(), "the previous snapshot's entry did not stay")
+	push("third")
+	require.EqualValues(t, "MISS", fetch())
+	require.Equal(t, 2, entries(), "the entry behind the last two snapshots stayed")
+	require.EqualValues(t, "HIT", fetch())
+}
+
 func TestPackCacheDisabledByNegativeConfig(t *testing.T) {
 	f := newFixture(t)
 	s, h := newCDN(t, f, func(c *config.Config) { c.MaxPackCacheBytes = -1 })
