@@ -235,7 +235,7 @@ func TestMaintenanceBacksOffAfterFailedCollection(t *testing.T) {
 	deadline := time.Now().Add(time.Second)
 	for time.Now().Before(deadline) {
 		s.mu.Lock()
-		s.queueRepackLocked(l.entry)
+		s.queueRepackLocked(l.entry, true)
 		s.mu.Unlock()
 		time.Sleep(10 * time.Millisecond)
 	}
