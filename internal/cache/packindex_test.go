@@ -11,10 +11,12 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"gitlab.com/banyan-vcs/git-cdn/internal/protocol"
 )
 
 // storeTestPack publishes a source file as a response-pack entry under the
-// lease's scope and returns the entry's key bytes.
+// lease's scope and returns the entry's key bytes. It is stored for the
+// zero snapshot, like every entry of a test that does not turn snapshots.
 func storeTestPack(t *testing.T, l *Lease, payload []byte) []byte {
 	t.Helper()
 	source := filepath.Join(t.TempDir(), "source")
@@ -23,9 +25,43 @@ func storeTestPack(t *testing.T, l *Lease, payload []byte) []byte {
 	for i := range key {
 		key[i] = byte(i)
 	}
-	stored, err := l.StorePack(key, source)
+	stored, err := l.StorePack(key, protocol.Snapshot{}, source)
 	require.NoError(t, err)
 	require.True(t, stored)
+	return key
+}
+
+// testPackName is the published name of an entry storeTestPack stored.
+func testPackName(key []byte, size int64) string {
+	return packName(hexed(key), size, snapshotTag(protocol.Snapshot{}))
+}
+
+// snapshotForTip builds the snapshot of a one-ref advertisement of tip,
+// observed at the given time, the way the server builds it at parse time.
+func snapshotForTip(t *testing.T, tip string, observed time.Time) protocol.Snapshot {
+	t.Helper()
+	data := append(protocol.Encode(tip+" refs/heads/main\n"), []byte("0000")...)
+	snapshot, err := protocol.ParseRefs(data)
+	require.NoError(t, err)
+	snapshot.ObservedAt = observed
+	return snapshot
+}
+
+// storeForSnapshot publishes payload under key for snapshot and reports
+// whether a new entry was written.
+func storeForSnapshot(t *testing.T, l *Lease, key []byte, payload string, snapshot protocol.Snapshot) bool {
+	t.Helper()
+	source := filepath.Join(t.TempDir(), "source")
+	require.NoError(t, os.WriteFile(source, []byte(payload), 0600))
+	stored, err := l.StorePack(key, snapshot, source)
+	require.NoError(t, err)
+	return stored
+}
+
+// keyedKey is the response key of a test entry, unique to id.
+func keyedKey(id byte) []byte {
+	key := make([]byte, 32)
+	key[31] = id
 	return key
 }
 
@@ -65,7 +101,7 @@ func TestPackIndexSelfHealsTruncation(t *testing.T) {
 	l := testLease(t, s, "healing")
 	key := storeTestPack(t, l, []byte("full response body that will be truncated"))
 	scope := l.entry.key
-	path := filepath.Join(s.packDir(scope), packName(key, int64(len("full response body that will be truncated"))))
+	path := filepath.Join(s.packDir(scope), testPackName(key, int64(len("full response body that will be truncated"))))
 	l.Release()
 	settlePacks(t, s)
 
@@ -150,13 +186,8 @@ func TestAccessStampsThrottleAndFlushAtClose(t *testing.T) {
 // storeKeyedPack publishes payload under a key that is unique to id.
 func storeKeyedPack(t *testing.T, l *Lease, id byte, payload string) []byte {
 	t.Helper()
-	source := filepath.Join(t.TempDir(), "source")
-	require.NoError(t, os.WriteFile(source, []byte(payload), 0600))
-	key := make([]byte, 32)
-	key[31] = id
-	stored, err := l.StorePack(key, source)
-	require.NoError(t, err)
-	require.True(t, stored)
+	key := keyedKey(id)
+	require.True(t, storeForSnapshot(t, l, key, payload, protocol.Snapshot{}))
 	return key
 }
 
@@ -293,7 +324,7 @@ func TestStoredPackServesBeforeItsFlush(t *testing.T) {
 	payload := []byte("published before its data reached the disk")
 	key := storeTestPack(t, l, payload)
 	scope := l.entry.key
-	published := filepath.Join(s.packDir(scope), packName(key, int64(len(payload))))
+	published := filepath.Join(s.packDir(scope), testPackName(key, int64(len(payload))))
 	l.Release()
 
 	file, err := s.LookupPack(scope, key)
@@ -401,7 +432,7 @@ func TestPruningEvictsAnEntryAwaitingItsFlush(t *testing.T) {
 	require.EqualValues(t, len("second"), s.Stats().Bytes, "pruning left the evicted bytes charged")
 
 	release()
-	published := filepath.Join(s.packDir(scope), packName(second, int64(len("second"))))
+	published := filepath.Join(s.packDir(scope), testPackName(second, int64(len("second"))))
 	require.Eventually(t, func() bool {
 		_, err := os.Stat(published)
 		return err == nil && !pendingPack(t, s, scope, second)
@@ -421,7 +452,7 @@ func TestForgettingAPackSparesANewerGeneration(t *testing.T) {
 	scope := l.entry.key
 	charge := func(size int64) {
 		s.mu.Lock()
-		s.chargePack(l.entry, "abcd", size, false, time.Now())
+		s.chargePack(l.entry, "abcd", size, "", false, time.Now())
 		s.mu.Unlock()
 	}
 	s.mu.Lock()

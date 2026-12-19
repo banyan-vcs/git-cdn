@@ -52,9 +52,19 @@ Cacheable requests — done-terminated fetches without client haves, which
 includes shallow and filtered shapes — reuse their completed responses
 verbatim. Entries live under `repos/<identity>/packcache/`, keyed by the
 repository identity, the exact decoded request bytes and the live ref
-snapshot, so a new tip or tag produces a new key. A hit streams the stored
-file without consulting repository objects, hydration or upload-pack; the
-per-request upstream authorization probe is unchanged. Entry bytes count
+snapshot, so a new tip or tag produces a new key. The entry's name carries
+that snapshot. A repository keeps the entries of the two newest snapshots
+it has served or stored a response for and drops the rest when the next
+response is stored, or when its storage refs catch up — the only chance
+for a repository that keeps serving warm hits. Nothing asks for those
+entries again, and until the per-repository limit they used to hold their
+bytes. The previous snapshot keeps its place because requests authorized
+before a push are still finishing, and an origin whose advertisement flaps
+between two states keeps both sides. An entry written before names carried
+a snapshot counts as the previous one until the next turn. A hit streams
+the stored file without consulting repository objects, hydration or
+upload-pack; the per-request upstream authorization probe is unchanged.
+Entry bytes count
 toward the scope size and the persistent budget from the moment they are
 stored, whichever lease stored them: the in-memory index is the authority
 for those bytes, and a directory rescan adds the indexed sizes instead of

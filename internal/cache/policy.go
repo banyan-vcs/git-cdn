@@ -11,7 +11,6 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -62,6 +61,14 @@ type entry struct {
 	// lookups Stat one file instead of scanning the directory. It is guarded
 	// by Store.mu and rebuilt at startup.
 	packs map[string]*packEntry
+	// snapshotCurrent and snapshotPrevious tag the two newest ref snapshots
+	// the scope served or stored a response for; the response packs of any
+	// other snapshot are superseded and go. snapshotAt is the observation
+	// time of the current one, which keeps an older advertisement from
+	// turning the two over.
+	snapshotCurrent  string
+	snapshotPrevious string
+	snapshotAt       time.Time
 	// Reconciliation debounce: reconcileFP is the fingerprint of the last
 	// snapshot SyncRefs applied, hydrateSince counts hydrations since that
 	// application (the accumulation gate for snapshots that never drift),
@@ -458,11 +465,11 @@ func measureScope(path string) (scopeMeasure, error) {
 			// Response-pack bytes are counted through the index, not here.
 			// A published file is named by its entry under either name:
 			// in place, or under the staging suffix until its flush.
-			if hexed, size, _ := packFileName(filepath.Base(p)); hexed != "" {
+			if hexed, size, tag, _ := packFileName(filepath.Base(p)); hexed != "" {
 				if m.packFiles == nil {
 					m.packFiles = make(map[string]struct{})
 				}
-				m.packFiles[hexed+"-"+strconv.FormatInt(size, 10)] = struct{}{}
+				m.packFiles[packName(hexed, size, tag)] = struct{}{}
 			}
 			return nil
 		}
@@ -498,7 +505,7 @@ func measureScope(path string) (scopeMeasure, error) {
 // Store.mu.
 func (s *Store) applyMeasureLocked(e *entry, m scopeMeasure) {
 	for hexed, p := range e.packs {
-		if _, present := m.packFiles[hexed+"-"+strconv.FormatInt(p.size, 10)]; !present {
+		if _, present := m.packFiles[packName(hexed, p.size, p.tag)]; !present {
 			delete(e.packs, hexed)
 			continue
 		}
@@ -555,11 +562,14 @@ func (s *Store) loadEntries() error {
 // in-memory recency; the stamp only orders cold scopes after a restart.
 const accessFlushInterval = 30 * time.Second
 
-// packEntry is one indexed response-pack file: its published size and the
-// last time it was served. Recency lives in memory only; after a restart
-// it starts from the file's modification time, which is the publish time.
+// packEntry is one indexed response-pack file: its published size, the
+// snapshot it answers to and the last time it was served. Recency lives in
+// memory only; after a restart it starts from the file's modification
+// time, which is the publish time. An entry written before names carried
+// the snapshot has none.
 type packEntry struct {
 	size     int64
+	tag      string
 	accessed time.Time
 	// pending is set while the entry serves under the staging suffix,
 	// waiting for the flush that makes its data durable.
@@ -567,8 +577,9 @@ type packEntry struct {
 }
 
 // scanPackIndex rebuilds the response-pack index from published entry
-// names (<key hex>-<size>). Staging leftovers were swept before this runs,
-// and none is listed: a file still under that suffix was never flushed.
+// names (<key hex>-<size>-<snapshot>). Staging leftovers were swept before
+// this runs, and none is listed: a file still under that suffix was never
+// flushed.
 func scanPackIndex(dir string) map[string]*packEntry {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -576,7 +587,7 @@ func scanPackIndex(dir string) map[string]*packEntry {
 	}
 	var index map[string]*packEntry
 	for _, entry := range entries {
-		hexed, size, pending := packFileName(entry.Name())
+		hexed, size, tag, pending := packFileName(entry.Name())
 		if entry.IsDir() || hexed == "" || pending {
 			continue
 		}
@@ -587,7 +598,7 @@ func scanPackIndex(dir string) map[string]*packEntry {
 		if index == nil {
 			index = make(map[string]*packEntry)
 		}
-		index[hexed] = &packEntry{size: size, accessed: published}
+		index[hexed] = &packEntry{size: size, accessed: published, tag: tag}
 	}
 	return index
 }

@@ -422,7 +422,7 @@ func (s *Server) generateLocal(ctx context.Context, lease *cache.Lease, scope st
 	if key != nil {
 		phase = "pack_store"
 		packStore = "SKIPPED"
-		if stored, err := lease.StorePack(key, output.Name()); err != nil {
+		if stored, err := lease.StorePack(key, snapshot, output.Name()); err != nil {
 			packStore = "FAILED"
 			logging.Logger(ctx, s.logger).LogAttrs(ctx, slog.LevelDebug, "response pack cache store failed", logging.ErrorAttrs(err)...)
 		} else if stored {

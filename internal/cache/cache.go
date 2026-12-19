@@ -310,13 +310,16 @@ var ReconcileIdleWait = 2 * time.Second
 // request preempted finds that request's snapshot and never reapplies the
 // older one it was started for.
 func (s *Store) Reconcile(key string, snapshot protocol.Snapshot) {
-	if s.Git == nil || s.maintenance == nil {
-		return
-	}
 	fp := snapshot.Fingerprint()
 	s.mu.Lock()
 	e := s.entries[key]
-	if e == nil || e.size == 0 || s.closed {
+	// Whichever way the gates below fall, the scope has seen this snapshot:
+	// a warm hit alone can be what tells that the response packs of an
+	// older one are superseded.
+	if e != nil {
+		s.observeSnapshotLocked(e, snapshot)
+	}
+	if e == nil || e.size == 0 || s.closed || s.Git == nil || s.maintenance == nil {
 		s.mu.Unlock()
 		return
 	}
