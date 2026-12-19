@@ -196,7 +196,7 @@
         原站响应——HIT 针对对象，不是复用的 pack</div>
     </div>
     <p style="margin-top:26px;max-width:46em;color:var(--ink-soft)">
-      这些行为由 60 个文件中的 322 个测试函数和 1 个 fuzz 入口钉死，CI
+      这些行为由 64 个文件中的 346 个测试函数和 1 个 fuzz 入口钉死，CI
       带 race 检测运行，
       用标准 Git 客户端驱动带认证的 <code>git http-backend</code>——
       <a href="https://github.com/banyan-vcs/git-cdn/blob/next/docs/testing.md">docs/testing.md</a>。</p>
@@ -220,7 +220,8 @@
         <p>clone 形状的 fetch——带 want、<code>done</code>、没有
         have——生成完的响应被存储，下一个相同的请求逐字流式复用，键是
         请求字节和实时 refs 快照。补齐、refs 视图和 upload-pack 全部
-        跳过，鉴权探测照常进行。每仓库 1 GiB，最近最少服务的先淘汰。
+        跳过，鉴权探测照常进行。每仓库 1 GiB，最近最少服务的先淘汰；
+        refs 变动后，最近两个快照的响应保留，更早的清掉。
         并发的相同 clone 共享一次生成，TLS 与 SSH 上还共享对存好文件的
         一次读取；明文 HTTP 上由各自的连接直接发送这个文件。</p></div>
       <div class="card"><h3><span class="glyph">≡</span>shallow 与 filter，同样本地</h3>
@@ -233,12 +234,16 @@
         <p>仓库间默认 20&nbsp;GiB 的 LRU 预算，响应 pack 也计入。访问
         时间跨重启保留；活动租约和排队请求保护其仓库；已淘汰的仓库可
         再次按需获取。淘汰先把仓库目录移开，再在后台删除内容，没有请求
-        需要等别的仓库的文件删完。</p></div>
+        需要等别的仓库的文件删完。可选的磁盘水位
+        <code>min_free_disk_bytes</code> 默认关闭；打开后可用空间低于水位
+        时缓存不再增长，请求照常回源。</p></div>
       <div class="card"><h3><span class="glyph">⚙</span>守规矩的后台维护</h3>
         <p>空闲仓库做 geometric repack；cruft GC 的保留窗口最短 14 天，
         有自己的时限，并顺带重建 commit-graph，让祖先判断停在
-        generation 边界。失败保留原 pack，按倍增退避重试；容量不足跳过
-        维护，不影响客户端响应。</p></div>
+        generation 边界。空闲且只有一两个 pack 的仓库会得到一份可达性
+        位图，clone 直接拷贝存好的对象，不再重新编码。失败保留原
+        pack，按倍增退避重试；容量不足
+        跳过维护，不影响客户端响应。</p></div>
       <div class="card"><h3><span class="glyph">▣</span>Git 进程的 cgroup 隔离</h3>
         <p>可选，默认关闭。在带 cgroup v2 的 Linux 上，每个 Git 子进程都跑在
         所属仓库的控制组里——补齐、pack 生成和维护都一样——每组可以有内存

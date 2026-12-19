@@ -207,7 +207,7 @@
         an upstream response — HIT counts objects, not reused packs</div>
     </div>
     <p style="margin-top:26px;max-width:46em;color:var(--ink-soft)">
-      The behavior is pinned by 322 test functions across 60 files plus a
+      The behavior is pinned by 346 test functions across 64 files plus a
       fuzz target, race-enabled in CI, driving an authenticated
       <code>git http-backend</code> with standard Git clients —
       <a href="https://github.com/banyan-vcs/git-cdn/blob/next/docs/testing.md">docs/testing.md</a>.</p>
@@ -234,9 +234,10 @@
         it verbatim, keyed by the request bytes and the live ref snapshot.
         Hydration, ref views and upload-pack are skipped; the authorization
         probe still runs. One GiB per repository, least recently served
-        first. Concurrent identical clones share one generation, and over
-        TLS and SSH one read of the stored file; on plain HTTP each
-        connection sends the file itself.</p></div>
+        first; once the refs move, the two latest snapshots keep their
+        responses and older ones are dropped. Concurrent identical clones
+        share one generation, and over TLS and SSH one read of the stored
+        file; on plain HTTP each connection sends the file itself.</p></div>
       <div class="card"><h3><span class="glyph">≡</span>Shallow and filtered, still local</h3>
         <p><code>git clone --depth=1</code> and
         <code style="white-space:nowrap">--filter=blob:none</code> fetches
@@ -249,14 +250,19 @@
         queued requests pin their repositories; evicted repositories hydrate
         again on demand. Eviction moves a repository aside and deletes its
         contents in the background, so no request waits for another
-        repository's files.</p></div>
+        repository's files. An optional free-space floor
+        (<code>min_free_disk_bytes</code>, off by default) stops the cache
+        from growing once the disk runs low; requests pass through to the
+        origin meanwhile.</p></div>
       <div class="card"><h3><span class="glyph">⚙</span>Maintenance that behaves</h3>
         <p>Geometric repack on idle repositories; cruft GC with a 14-day
         minimum retention window and its own deadline, rebuilding the
-        commit-graph so ancestry checks stop at generation boundaries.
-        Failures keep the existing packs and are retried under a doubling
-        backoff; capacity shortage skips maintenance without failing
-        clients.</p></div>
+        commit-graph so ancestry checks stop at generation boundaries. A
+        quiet repository of one or two packs gets a reachability bitmap,
+        so a clone copies stored objects instead of encoding them again.
+        Failures keep the
+        existing packs and are retried under a doubling backoff; capacity
+        shortage skips maintenance without failing clients.</p></div>
       <div class="card"><h3><span class="glyph">▣</span>Git in control groups</h3>
         <p>Optional, off by default. On Linux with cgroup v2 every Git child
         process runs in the control group of its repository — hydration,
