@@ -386,6 +386,7 @@ names a repository.
 | `gitcdn_cache_evictions_total`, `gitcdn_cache_evicted_bytes_total` | Repositories evicted to make room, and the bytes they held |
 | `gitcdn_repacks_total`, `gitcdn_repack_failures_total`, `gitcdn_repack_skipped_total` | Background geometric repacks: completed, failed, and completed without changing anything |
 | `gitcdn_gcs_total`, `gitcdn_gc_failures_total`, `gitcdn_gc_skipped_total` | Garbage collections, counted the same way |
+| `gitcdn_bitmaps_total`, `gitcdn_bitmap_failures_total`, `gitcdn_bitmap_skipped_total` | Reachability bitmaps written for scopes without one, counted the same way |
 | `gitcdn_reconciles_total`, `gitcdn_roots_retired_total` | Background reference reconciliations, and the pinned roots they moved into the retention grace |
 | `gitcdn_temp_response_bytes`, `gitcdn_temp_response_max_bytes` | Bytes in unfinished local responses, and the `max_temp_response_bytes` budget they draw on |
 | `gitcdn_pack_cache_bytes` | Bytes held by reusable response packs, part of the cache bytes |

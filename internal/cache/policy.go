@@ -48,6 +48,9 @@ type entry struct {
 	// so the maintenance queue decides from memory instead of a directory
 	// listing under the store mutex.
 	regularPacks int
+	// hasBitmap says the same rescan found a reachability bitmap in the
+	// pack directory.
+	hasBitmap bool
 	// accessFlushed is the last persisted .access stamp; recency writes
 	// are throttled to accessFlushInterval because LRU needs seconds-level
 	// granularity, not one disk write per request. accessDirty marks a
@@ -89,10 +92,11 @@ type entry struct {
 	// last slot stands for.
 	activity     []uint32
 	activityHour int64
-	// gc and repack back off after a failed or capacity-skipped maintenance
-	// run.
+	// gc, repack and bitmap back off after a failed or capacity-skipped
+	// maintenance run.
 	gc     Backoff
 	repack Backoff
+	bitmap Backoff
 }
 
 // Backoff spaces out retries of work that keeps failing. The first failure
@@ -321,6 +325,9 @@ type Stats struct {
 	GCs           uint64
 	GCFailed      uint64
 	GCSkipped     uint64
+	Bitmaps       uint64
+	BitmapFailed  uint64
+	BitmapSkipped uint64
 	Reconciles    uint64
 	RootsRetired  uint64
 }
@@ -328,7 +335,7 @@ type Stats struct {
 func (s *Store) Stats() Stats {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return Stats{Bytes: s.usedBytes, MaxBytes: s.maxBytes.Load(), ReservedBytes: s.reservedBytes, Entries: len(s.entries), Evictions: s.evictions, EvictedBytes: s.evictedBytes, Repacks: s.repacks, RepackFailed: s.repackFailed, RepackSkipped: s.repackSkipped, GCs: s.gcs, GCFailed: s.gcFailed, GCSkipped: s.gcSkipped, Reconciles: s.reconciles, RootsRetired: s.rootsRetired}
+	return Stats{Bytes: s.usedBytes, MaxBytes: s.maxBytes.Load(), ReservedBytes: s.reservedBytes, Entries: len(s.entries), Evictions: s.evictions, EvictedBytes: s.evictedBytes, Repacks: s.repacks, RepackFailed: s.repackFailed, RepackSkipped: s.repackSkipped, GCs: s.gcs, GCFailed: s.gcFailed, GCSkipped: s.gcSkipped, Bitmaps: s.bitmaps, BitmapFailed: s.bitmapFailed, BitmapSkipped: s.bitmapSkipped, Reconciles: s.reconciles, RootsRetired: s.rootsRetired}
 }
 
 // Scope is one cached repository's share of the admin view: the scope key
@@ -432,6 +439,7 @@ func directorySize(path string) (int64, error) {
 type scopeMeasure struct {
 	size         int64 // logical regular-file bytes
 	regularPacks int   // object packs without a cruft .mtimes sidecar
+	bitmap       bool  // a reachability bitmap among the packs
 	// packFiles names the published response-pack entries, so the writer
 	// that measured the scope can drop index entries whose file is gone.
 	packFiles map[string]struct{}
@@ -486,6 +494,8 @@ func measureScope(path string) (scopeMeasure, error) {
 					cruft = make(map[string]bool)
 				}
 				cruft[strings.TrimSuffix(p, ".mtimes")] = true
+			case ".bitmap":
+				m.bitmap = true
 			}
 		}
 		return nil
@@ -514,6 +524,7 @@ func (s *Store) applyMeasureLocked(e *entry, m scopeMeasure) {
 	s.usedBytes += m.size - e.size
 	e.size = m.size
 	e.regularPacks = m.regularPacks
+	e.hasBitmap = m.bitmap
 }
 
 func (s *Store) loadEntries() error {

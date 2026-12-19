@@ -64,6 +64,9 @@ type Store struct {
 	gcs           uint64
 	gcFailed      uint64
 	gcSkipped     uint64
+	bitmaps       uint64
+	bitmapFailed  uint64
+	bitmapSkipped uint64
 	reconciles    uint64
 	rootsRetired  uint64
 }
@@ -140,7 +143,7 @@ func Open(root string, git *nativegit.Runner, maxBytes int64, options ...RepackO
 		s.repackQueue = make(chan string, 64)
 		s.workers.Add(1)
 		for _, e := range s.entries {
-			s.queueRepackLocked(e)
+			s.queueRepackLocked(e, true)
 		}
 		go s.maintain()
 	}
@@ -554,7 +557,7 @@ func (l *Lease) release(foreground bool) {
 		_ = os.Remove(filepath.Dir(l.Dir))
 	}
 	if foreground && e.users == 0 && s.entries[e.key] == e {
-		s.queueRepackLocked(e)
+		s.queueRepackLocked(e, false)
 	}
 	s.mu.Unlock()
 	s.flushAccess(filepath.Dir(l.Dir), now, flush)
