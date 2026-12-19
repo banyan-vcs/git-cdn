@@ -2,6 +2,7 @@ package cache
 
 import (
 	"context"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"log/slog"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"gitlab.com/banyan-vcs/git-cdn/internal/logging"
+	"gitlab.com/banyan-vcs/git-cdn/internal/protocol"
 )
 
 // The response pack cache stores complete upload-pack responses verbatim,
@@ -39,6 +41,12 @@ import (
 // and renames it into place. A crash before that loses the entry and never
 // data: at startup every staging file is an orphan. Git syncs the object
 // packs it writes itself; only these files needed the arrangement.
+//
+// An entry answers to the one snapshot its key was derived from, so once
+// the upstream moves on nothing names it again. The repository keeps the
+// entries of the two newest snapshots it has seen and drops the rest when
+// the next response is stored or its storage refs catch up; left alone
+// they held their bytes until the per-repository limit.
 
 func (s *Store) packDir(scope string) string {
 	return filepath.Join(s.Root, "repos", scope, "packcache")
@@ -48,10 +56,35 @@ func (l *Lease) packDir() string {
 	return l.store.packDir(l.entry.key)
 }
 
-// Entries carry the published size in their name and a mismatch on lookup
-// (truncation, tampering) removes the entry and forces regeneration.
-func packName(key []byte, size int64) string {
-	return fmt.Sprintf("%x-%d", key, size)
+// Entries carry the published size and the snapshot they answer to in
+// their name, and a mismatch on lookup (truncation, tampering) removes the
+// entry and forces regeneration. An entry stored before names carried the
+// snapshot keeps its shorter name.
+func packName(hexed string, size int64, tag string) string {
+	name := hexed + "-" + strconv.FormatInt(size, 10)
+	if tag != "" {
+		name += "-" + tag
+	}
+	return name
+}
+
+// snapshotTag identifies a snapshot in an entry's name: the first eight
+// bytes of its fingerprint, in hex.
+func snapshotTag(snapshot protocol.Snapshot) string {
+	fingerprint := snapshot.Fingerprint()
+	return hex.EncodeToString(fingerprint[:8])
+}
+
+func tagged(tag string) bool {
+	if len(tag) != 16 {
+		return false
+	}
+	for _, c := range tag {
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 // stagingSuffix marks what the next start must not trust: a link whose
@@ -60,23 +93,28 @@ func packName(key []byte, size int64) string {
 const stagingSuffix = ".staging"
 
 // packFileName classifies a file of a response-pack directory by its name.
-// hexed and size name the index entry a published file answers to, and are
-// empty and zero for a link still being published; pending is set while a
-// published file is still under the staging suffix.
-func packFileName(name string) (hexed string, size int64, pending bool) {
+// hexed, size and tag name the index entry a published file answers to —
+// an entry written before names carried a snapshot has none — and hexed is
+// empty for a link still being published; pending is set while a published
+// file is still under the staging suffix.
+func packFileName(name string) (hexed string, size int64, tag string, pending bool) {
 	if strings.HasSuffix(name, stagingSuffix) {
 		name, pending = strings.TrimSuffix(name, stagingSuffix), true
 	}
 	// The key is hex, so the first dash starts the size.
 	hexed, digits, ok := strings.Cut(name, "-")
 	if !ok || !digest(hexed) {
-		return "", 0, false
+		return "", 0, "", false
+	}
+	digits, tag, _ = strings.Cut(digits, "-")
+	if tag != "" && !tagged(tag) {
+		return "", 0, "", false
 	}
 	size, err := strconv.ParseInt(digits, 10, 64)
 	if err != nil || size <= 0 {
-		return "", 0, false
+		return "", 0, "", false
 	}
-	return hexed, size, pending
+	return hexed, size, tag, pending
 }
 
 // LookupPack opens the stored response for key in the named scope. A nil
@@ -104,13 +142,13 @@ func (s *Store) LookupPack(scope string, key []byte) (*os.File, error) {
 	if p := e.packs[hexed]; p != nil {
 		// Recency is in-memory only: it orders pruning inside this process.
 		p.accessed = time.Now()
-		found = &packEntry{size: p.size, accessed: p.accessed, pending: p.pending}
+		found = &packEntry{size: p.size, accessed: p.accessed, pending: p.pending, tag: p.tag}
 	}
 	s.mu.Unlock()
 	if found == nil {
 		return nil, nil
 	}
-	published := packName(key, found.size)
+	published := packName(hexed, found.size, found.tag)
 	// An entry published moments ago serves from the staging name until its
 	// flush renames it, which may fall between the index and the disk: the
 	// name its index entry named is tried first and the other one second.
@@ -181,7 +219,7 @@ func (s *Store) forgetPack(scope, hexed string, size int64) {
 // chargePack enters a published entry into the index, replacing the entry
 // of an earlier generation of the same key, and moves the budgets by the
 // difference. Caller holds Store.mu.
-func (s *Store) chargePack(e *entry, hexed string, size int64, pending bool, accessed time.Time) {
+func (s *Store) chargePack(e *entry, hexed string, size int64, tag string, pending bool, accessed time.Time) {
 	if e.packs == nil {
 		e.packs = make(map[string]*packEntry)
 	}
@@ -189,9 +227,22 @@ func (s *Store) chargePack(e *entry, hexed string, size int64, pending bool, acc
 	if old := e.packs[hexed]; old != nil {
 		previous = old.size
 	}
-	e.packs[hexed] = &packEntry{size: size, accessed: accessed, pending: pending}
+	e.packs[hexed] = &packEntry{size: size, accessed: accessed, pending: pending, tag: tag}
 	e.size += size - previous
 	s.usedBytes += size - previous
+}
+
+// observeSnapshotLocked records the snapshot a response was served or
+// stored for. A scope keeps the response packs of the two newest snapshots
+// it has seen, and an older advertisement that still turns up — a request
+// authorized before a push, an origin whose refs flap — must not turn them
+// over. Caller holds Store.mu.
+func (s *Store) observeSnapshotLocked(e *entry, snapshot protocol.Snapshot) {
+	tag := snapshotTag(snapshot)
+	if tag == e.snapshotCurrent || e.snapshotCurrent != "" && !snapshot.ObservedAt.IsZero() && snapshot.ObservedAt.Before(e.snapshotAt) {
+		return
+	}
+	e.snapshotPrevious, e.snapshotCurrent, e.snapshotAt = e.snapshotCurrent, tag, snapshot.ObservedAt
 }
 
 // LookupPack opens a stored response for key under the lease's scope.
@@ -226,17 +277,23 @@ var holdPackFlush func()
 // scope's pack mutex without excluding readers elsewhere. The entry's bytes
 // enter the scope size and the store budget here, whichever lease stored
 // them: a reader lease never rescans its scope, so without this the budget
-// would miss every entry stored on the shared path.
+// would miss every entry stored on the shared path. The snapshot is the one
+// the response was authorized under: it names the entry and tells which
+// entries of the scope it supersedes.
 //
 // The entry is indexed at once and serves; the flush that makes its data
 // durable follows in the background.
-func (l *Lease) StorePack(key []byte, source string) (bool, error) {
+func (l *Lease) StorePack(key []byte, snapshot protocol.Snapshot, source string) (bool, error) {
 	l.entry.packMu.Lock()
 	defer l.entry.packMu.Unlock()
 	limit := l.store.PackCacheBytes()
 	if limit <= 0 || len(key) != 32 {
 		return false, nil
 	}
+	tag := snapshotTag(snapshot)
+	l.store.mu.Lock()
+	l.store.observeSnapshotLocked(l.entry, snapshot)
+	l.store.mu.Unlock()
 	dir := l.packDir()
 	if err := ensureDirectory(dir); err != nil {
 		return false, err
@@ -255,7 +312,7 @@ func (l *Lease) StorePack(key []byte, source string) (bool, error) {
 		_ = os.Remove(staging)
 		return false, nil // a response this large never fits the budget
 	}
-	target := filepath.Join(dir, packName(key, info.Size()))
+	target := filepath.Join(dir, packName(hexed, info.Size(), tag))
 	if _, err := os.Lstat(target); err == nil {
 		_ = os.Remove(staging)
 		now := time.Now()
@@ -263,7 +320,7 @@ func (l *Lease) StorePack(key []byte, source string) (bool, error) {
 		// Already published. The index may have lost sight of it while
 		// another lookup was on the disk; charge it again rather than
 		// regenerate the response for every request.
-		l.store.chargePack(l.entry, hexed, info.Size(), false, now)
+		l.store.chargePack(l.entry, hexed, info.Size(), tag, false, now)
 		l.store.mu.Unlock()
 		return false, nil
 	}
@@ -287,8 +344,12 @@ func (l *Lease) StorePack(key []byte, source string) (bool, error) {
 	}
 	now := time.Now()
 	l.store.mu.Lock()
-	l.store.chargePack(l.entry, hexed, info.Size(), true, now)
+	l.store.chargePack(l.entry, hexed, info.Size(), tag, true, now)
 	l.store.mu.Unlock()
+	// Superseded entries go before the pruning decides by recency: they
+	// were served until the snapshot moved, so they can be the more
+	// recently used half of the directory.
+	l.dropSupersededPacks(dir, hexed)
 	l.prunePacks(dir, limit)
 	// Like a writer's release, a stored entry may push the store over its
 	// budget; the oldest idle scopes make room.
@@ -298,6 +359,59 @@ func (l *Lease) StorePack(key []byte, source string) (bool, error) {
 	l.store.scheduleTrashClean()
 	l.store.queuePackFlush(&packFlush{store: l.store, scope: l.entry.key, hexed: hexed, size: info.Size(), pending: pending, target: target})
 	return true, nil
+}
+
+// dropSupersededPacks removes the entries of snapshots the scope has left
+// behind: every snapshot but the two newest it has seen. A response is
+// keyed by the snapshot it was authorized under, so nothing asks for those
+// entries again, and until now they kept their bytes until the
+// per-repository limit pruned them by recency. Entries written before
+// names carried a snapshot have no tag and stand in for the previous one
+// until the next turn. spared names the key of an entry the caller just
+// wrote: its generation is paid for and the requests waiting on it are
+// about to read it, whatever snapshot it answers to. Caller holds the
+// scope's pack mutex, so no other publisher touches the directory
+// meanwhile; a reader still streaming a removed entry keeps its open file.
+func (l *Lease) dropSupersededPacks(dir, spared string) {
+	l.store.mu.Lock()
+	current, previous := l.entry.snapshotCurrent, l.entry.snapshotPrevious
+	l.store.mu.Unlock()
+	if current == "" {
+		return
+	}
+	files, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	type removed struct {
+		hexed string
+		size  int64
+	}
+	var gone []removed
+	var bytes int64
+	for _, file := range files {
+		hexed, size, tag, _ := packFileName(file.Name())
+		if hexed == "" || hexed == spared || file.IsDir() || tag == current || tag == previous {
+			continue
+		}
+		if err := os.Remove(filepath.Join(dir, file.Name())); err == nil {
+			gone = append(gone, removed{hexed, size})
+			bytes += size
+		}
+	}
+	if len(gone) == 0 {
+		return
+	}
+	l.store.mu.Lock()
+	for _, g := range gone {
+		if p := l.entry.packs[g.hexed]; p != nil && p.size == g.size {
+			delete(l.entry.packs, g.hexed)
+			l.entry.size -= p.size
+			l.store.usedBytes -= p.size
+		}
+	}
+	l.store.mu.Unlock()
+	l.store.Git.Logger().Info("response pack cache superseded", "cache_key", l.entry.key, "entries", len(gone), "bytes", bytes)
 }
 
 // prunePacks removes stray staging files and the least recently served
@@ -325,7 +439,7 @@ func (l *Lease) prunePacks(dir string, limit int64) {
 			continue
 		}
 		p := packed{path: path}
-		hexed, _, _ := packFileName(entry.Name())
+		hexed, _, _, _ := packFileName(entry.Name())
 		if hexed != "" {
 			p.hexed = hexed
 		} else if strings.HasSuffix(entry.Name(), stagingSuffix) {
