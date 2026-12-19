@@ -14,7 +14,7 @@
         } catch (e) {}
       })();
     </script>
-<meta name="description" content="git-cdn 文档集：设计、缓存策略、SSH 代理、HTTP 安全、日志、Docker、协议实验、配置与测试——主仓库中的九份文档。">
+<meta name="description" content="git-cdn 文档集：设计、缓存策略、SSH 代理、HTTP 安全、日志、Docker、命令行、协议实验、配置与测试——主仓库中的十份文档。">
 <link rel="icon" href="../assets/avatar.svg" type="image/svg+xml">
 <link rel="stylesheet" href="../assets/style.css">
 <script src="../assets/lang.js"></script>
@@ -52,7 +52,7 @@
         <p>架构、鉴权边界、对象存储与补齐、容量与并发、响应交付及其权衡，附代码地图。</p></div></div>
       <div class="row"><div class="no">config</div>
         <div><a class="title" href="https://github.com/banyan-vcs/git-cdn/blob/next/docs/configuration.md">配置参考</a>
-        <p>全部配置项及默认值、单/多站点模式、鉴权探测、请求限额、响应 pack 缓存、传输与 TLS、出站代理与私有 CA、客户端凭据绑定。</p></div></div>
+        <p>全部配置项及默认值、单/多站点模式、鉴权探测、请求限额、响应 pack 缓存、用控制组隔离 Git 进程、传输与 TLS、运维端点、出站代理与私有 CA、客户端凭据绑定。</p></div></div>
       <div class="row"><div class="no">cache</div>
         <div><a class="title" href="https://github.com/banyan-vcs/git-cdn/blob/next/docs/cache-policy.md">缓存策略</a>
         <p>容量准入、LRU 与租约保护、引用存储与 reftable 迁移、pack 维护、不可达对象保留、响应 pack 缓存，以及 GitHub 不存在仓库的响应处理。</p></div></div>
@@ -67,7 +67,7 @@
         <p>仓库访问、鉴权探测、对象补齐、响应 pack 与维护的结构化 JSON 事件，各自携带的字段，以及永不记录的内容。</p></div></div>
       <div class="row"><div class="no">docker</div>
         <div><a class="title" href="https://github.com/banyan-vcs/git-cdn/blob/next/docs/docker.md">Docker Compose</a>
-        <p>容器快速启动：HTTP 配置、配置挂载、可选 SSH，以及命名卷的数据管理。</p></div></div>
+        <p>容器快速启动：HTTP 配置、配置挂载、可选 SSH、可选的 Git 控制组、单个负载均衡器后面的集群示例，以及命名卷的数据管理。</p></div></div>
       <div class="row"><div class="no">cli</div>
         <div><a class="title" href="https://github.com/banyan-vcs/git-cdn/blob/next/docs/cli.md">命令行</a>
         <p>serve 与运维子命令、回环 admin 端点及其直接调用方式、节点排水，以及 reload 生效的范围。</p></div></div>
@@ -77,7 +77,7 @@
         <a href="https://github.com/banyan-vcs/git-cdn/blob/next/scripts/protocol-probe/main.go">实验脚本</a>可复现，不访问网络、不使用个人凭据。</p></div></div>
       <div class="row"><div class="no">testing</div>
         <div><a class="title" href="https://github.com/banyan-vcs/git-cdn/blob/next/docs/testing.md">测试</a>
-        <p>CI 矩阵、本地正确性套件、可选的真实仓库验证，以及性能测量规则。</p></div></div>
+        <p>CI 矩阵、本地正确性套件、可选的真实仓库验证、性能测量规则，以及落实这些规则的 Docker 性能场景。</p></div></div>
     </div>
   </div>
 </section>

@@ -188,6 +188,8 @@
         <tr><td>discovery · ls-refs</td><td>live upstream forwarding, capabilities and refs preserved</td></tr>
         <tr><td>v2 fetch, wants are fresh tip / tag / peeled OIDs</td><td>served locally — the four steps above</td></tr>
         <tr><td>v2 fetch with <code>deepen</code> or <code>filter</code></td><td>served locally, same path — the directives are part of the request</td></tr>
+        <tr><td>v2 fetch whose wants are other OIDs</td><td>forwarded upstream for the origin to decide — the lazy blob fetches of a filtered clone go here</td></tr>
+        <tr><td>v2 fetch sent from a shallow clone</td><td>forwarded upstream — it names the boundaries it holds in <code>shallow</code> lines (<code style="white-space:nowrap">fetch --depth</code>, <code style="white-space:nowrap">--deepen</code>, <code style="white-space:nowrap">--unshallow</code>)</td></tr>
         <tr><td>have negotiation</td><td>haves naming cached commits inside the authorized history, or an object advertised to the client, are used; the others are dropped from the request, and a round left with none is answered with a NAK</td></tr>
         <tr><td>v2 fetch with <code>done</code> and no haves</td><td>its completed response is stored and reused verbatim by the next identical request (<code>X-GitCDN-Pack-Cache</code>)</td></tr>
         <tr><td>want-ref · SHA-256 · v0/v1 · unknown extensions</td><td>forwarded upstream</td></tr>
@@ -232,8 +234,9 @@
         it verbatim, keyed by the request bytes and the live ref snapshot.
         Hydration, ref views and upload-pack are skipped; the authorization
         probe still runs. One GiB per repository, least recently served
-        first, and concurrent identical clones share one generation and one
-        read.</p></div>
+        first. Concurrent identical clones share one generation, and over
+        TLS and SSH one read of the stored file; on plain HTTP each
+        connection sends the file itself.</p></div>
       <div class="card"><h3><span class="glyph">≡</span>Shallow and filtered, still local</h3>
         <p><code>git clone --depth=1</code> and
         <code style="white-space:nowrap">--filter=blob:none</code> fetches
@@ -254,6 +257,17 @@
         Failures keep the existing packs and are retried under a doubling
         backoff; capacity shortage skips maintenance without failing
         clients.</p></div>
+      <div class="card"><h3><span class="glyph">▣</span>Git in control groups</h3>
+        <p>Optional, off by default. On Linux with cgroup v2 every Git child
+        process runs in the control group of its repository — hydration,
+        pack generation and maintenance alike — with optional memory and CPU
+        limits per group and for all of them together. A process killed by
+        its memory limit is recognized and counted, and its request passes
+        through to the origin. A limit that cannot be applied fails the
+        startup rather than leaving Git unconfined; Docker mounts the cgroup
+        filesystem read-only for an unprivileged container, so the default
+        stack cannot use it — <code style="white-space:nowrap">docker-compose.cgroup.yml</code> is the
+        opt-in override.</p></div>
       <div class="card"><h3><span class="glyph">⧗</span>Back off, then pass through</h3>
         <p>Work that cannot succeed is not repeated for every request. A
         failed hydration, a response too large to generate and a failed
@@ -312,9 +326,20 @@
         sites — without naming one. A Grafana dashboard kept in the
         repository plots all of it. Structured JSON logs follow each
         request through its probe, hydration and pack preparation with its
-        cache, pack-cache and auth-cache outcome; <code>-log-level DEBUG</code>
+        cache, pack-cache and auth-cache outcome; <code>--log-level DEBUG</code>
         adds native Git commands and queue times. Logs omit credentials and
         upstream Git stderr.</p></div>
+      <div class="card"><h3><span class="glyph">⊞</span>Drain, reload, inspect</h3>
+        <p>The same binary operates a running node through a loopback-only
+        endpoint. <code>status</code> and <code>scopes</code> report its
+        counters and cached repositories. <code>drain</code> refuses new
+        requests with a 503 and turns <code>/healthz</code> to 503 as well,
+        so a probing load balancer takes the node out;
+        <code style="white-space:nowrap">drain --wait</code> waits until in-flight requests and SSH
+        sessions reach zero. <code>reload</code> applies size limits,
+        concurrency and rate limits, timeouts and the probe cache lifetime
+        live, and reports by name what needs a restart. A stop signal gives
+        what is still running fifteen seconds to finish.</p></div>
     </div>
   </div>
 </section>
@@ -355,7 +380,7 @@ git config --global \
 <pre><code>mkdir -p ~/.git-cdn
 cp config.example.yaml ~/.git-cdn/config.yaml
 go build -o bin/git-cdn ./cmd/git-cdn
-./bin/git-cdn   <span class="c"># listens on 127.0.0.1:8080</span>
+./bin/git-cdn serve   <span class="c"># listens on 127.0.0.1:8080</span>
 
 <span class="c"># needs Go 1.26+ and Git 2.45+ (reftable, protocol v2,
 # cruft packs); Linux or macOS</span></code></pre>

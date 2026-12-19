@@ -177,6 +177,8 @@
         <tr><td>discovery · ls-refs</td><td>实时代理原站，保留协议能力和 refs</td></tr>
         <tr><td>v2 fetch，want 是新鲜的 tip / tag / peeled OID</td><td>本地服务——上面的四步</td></tr>
         <tr><td>v2 fetch 带 <code>deepen</code> 或 <code>filter</code></td><td>本地服务，同一路径——指令属于请求的一部分</td></tr>
+        <tr><td>v2 fetch，want 是其他 OID</td><td>交给原站决定——带 filter 的克隆之后按 OID 懒取 blob 走这一条</td></tr>
+        <tr><td>浅克隆里发起的 v2 fetch</td><td>完整回源——请求用 <code>shallow</code> 行说明它持有的边界（<code style="white-space:nowrap">fetch --depth</code>，以及 <code style="white-space:nowrap">--deepen</code> 和 <code style="white-space:nowrap">--unshallow</code>）</td></tr>
         <tr><td>have 协商</td><td>指向已授权历史内已缓存提交、或公告给该客户端的对象的 have 参与协商，其余的从请求里剥离；一轮里一个都不剩时，回一个 NAK</td></tr>
         <tr><td>v2 fetch 带 <code>done</code>、没有 have</td><td>生成完的响应被存储，下一个相同的请求逐字复用（<code>X-GitCDN-Pack-Cache</code>）</td></tr>
         <tr><td>want-ref · SHA-256 · v0/v1 · 未知扩展</td><td>完整回源</td></tr>
@@ -218,8 +220,9 @@
         <p>clone 形状的 fetch——带 want、<code>done</code>、没有
         have——生成完的响应被存储，下一个相同的请求逐字流式复用，键是
         请求字节和实时 refs 快照。补齐、refs 视图和 upload-pack 全部
-        跳过，鉴权探测照常进行。每仓库 1 GiB，最近最少服务的先淘汰；
-        并发的相同 clone 共享一次生成、一次读取。</p></div>
+        跳过，鉴权探测照常进行。每仓库 1 GiB，最近最少服务的先淘汰。
+        并发的相同 clone 共享一次生成，TLS 与 SSH 上还共享对存好文件的
+        一次读取；明文 HTTP 上由各自的连接直接发送这个文件。</p></div>
       <div class="card"><h3><span class="glyph">≡</span>shallow 与 filter，同样本地</h3>
         <p><code>git clone --depth=1</code> 和
         <code style="white-space:nowrap">--filter=blob:none</code> 的
@@ -236,6 +239,14 @@
         有自己的时限，并顺带重建 commit-graph，让祖先判断停在
         generation 边界。失败保留原 pack，按倍增退避重试；容量不足跳过
         维护，不影响客户端响应。</p></div>
+      <div class="card"><h3><span class="glyph">▣</span>Git 进程的 cgroup 隔离</h3>
+        <p>可选，默认关闭。在带 cgroup v2 的 Linux 上，每个 Git 子进程都跑在
+        所属仓库的控制组里——补齐、pack 生成和维护都一样——每组可以有内存
+        和 CPU 上限，全部 Git 进程另有一个总上限。被内存上限杀掉的进程会被
+        认出来并计数，它的请求转给原站。配了却用不上时启动失败，不会带着
+        没被约束的 Git 进程继续运行；Docker 给非特权容器的 cgroup 文件系统
+        是只读的，默认栈用不上，<code style="white-space:nowrap">docker-compose.cgroup.yml</code> 是可选
+        的 override。</p></div>
       <div class="card"><h3><span class="glyph">⧗</span>先退避，再透传</h3>
         <p>做不成的事不会每个请求都重试一遍。补齐失败、响应大到生成
         不了、维护失败，各自进入退避——三十秒或一分钟起，倍增到一小
@@ -279,8 +290,16 @@
         仓库概览——数量、空闲时长、大小分布、按站点拆分；仓库里带一份 Grafana
         看板。结构化 JSON
         日志带着每个请求的缓存、pack 缓存和鉴权缓存结果，走过探测、补齐
-        和 pack 准备；<code>-log-level DEBUG</code> 加上原生 Git 命令和
+        和 pack 准备；<code>--log-level DEBUG</code> 加上原生 Git 命令和
         排队时间。日志不含凭据和原站 Git stderr。</p></div>
+      <div class="card"><h3><span class="glyph">⊞</span>排水、热更、查看</h3>
+        <p>同一个二进制经一个只听回环地址的端点运维正在运行的节点。
+        <code>status</code> 和 <code>scopes</code> 报告计数与缓存的仓库。
+        <code>drain</code> 让新请求得到 503，<code>/healthz</code> 也变成
+        503，靠健康探测的负载均衡据此把节点摘出去；<code style="white-space:nowrap">drain --wait</code>
+        等在途请求和 SSH 会话归零。<code>reload</code> 让大小上限、
+        并发与限速、各项超时和探测缓存的有效期立即生效，需要重启的项按名字
+        报出来。停机信号给还在跑的东西十五秒收尾。</p></div>
     </div>
   </div>
 </section>
@@ -319,7 +338,7 @@ git config --global \
 <pre><code>mkdir -p ~/.git-cdn
 cp config.example.yaml ~/.git-cdn/config.yaml
 go build -o bin/git-cdn ./cmd/git-cdn
-./bin/git-cdn   <span class="c"># 监听 127.0.0.1:8080</span>
+./bin/git-cdn serve   <span class="c"># 监听 127.0.0.1:8080</span>
 
 <span class="c"># 需要 Go 1.26+ 和 Git 2.45+（reftable、
 # protocol v2、cruft pack）；Linux 或 macOS</span></code></pre>
