@@ -195,7 +195,7 @@ func start(cmd *exec.Cmd, group cgroup.Group) error {
 func commandName(args []string) string {
 	for _, arg := range args {
 		switch arg {
-		case "init", "fetch", "upload-pack", "receive-pack", "index-pack", "rev-list", "update-ref", "for-each-ref", "cat-file", "merge-base", "repack", "prune", "commit-graph", "symbolic-ref", "rev-parse":
+		case "init", "fetch", "upload-pack", "receive-pack", "index-pack", "rev-list", "update-ref", "for-each-ref", "cat-file", "merge-base", "repack", "prune", "commit-graph", "multi-pack-index", "symbolic-ref", "rev-parse":
 			return arg
 		}
 	}

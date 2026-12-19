@@ -119,7 +119,7 @@ go test -race ./...
 go vet ./...
 ```
 
-63 个文件中的 336 个测试函数和 1 个 fuzz 入口；CI 在 Linux 和 macOS 上用
+64 个文件中的 346 个测试函数和 1 个 fuzz 入口；CI 在 Linux 和 macOS 上用
 标准 Git 客户端驱动带认证的 `git http-backend` 运行 `go test -race`
 （[docs/testing.md](docs/testing.md)）。
 
