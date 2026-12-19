@@ -32,6 +32,10 @@ native() { if command -v cygpath >/dev/null 2>&1; then cygpath -m "$1"; else ech
 out=${PERF_OUT:-$root/bin/perf/$(date +%Y%m%d-%H%M%S)-$profile}
 image=$root/bin/perf/image
 mkdir -p "$out" "$image"
+# From here the output directory is absolute: the driver reaches it through
+# the compose file, where a relative path would count from scripts/perf and
+# land the results somewhere else than the node's log.
+out=$(cd "$out" && pwd)
 rm -f "$image/git-cdn" "$image/git-cdn-perf"
 cp "$here/Dockerfile" "$image/Dockerfile"
 export CGO_ENABLED=0 GOOS=linux
