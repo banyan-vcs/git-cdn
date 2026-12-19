@@ -43,8 +43,13 @@ func (l *Lease) runBounded(ctx context.Context, stage string, run func(context.C
 	if size > ceiling() {
 		return ErrCapacity
 	}
-	err = watchGrowth(ctx, ceiling, func() (int64, error) { return directorySize(stage) }, run)
+	err = watchGrowth(ctx, l.store.floorReached, ceiling, func() (int64, error) { return directorySize(stage) }, run)
 	if err != nil {
+		return err
+	}
+	// A fetch that wrote fast and finished between two samples is judged
+	// the same way at exit.
+	if err := l.store.floorReached(); err != nil {
 		return err
 	}
 	size, err = directorySize(stage)
@@ -58,12 +63,12 @@ func (l *Lease) runBounded(ctx context.Context, stage string, run func(context.C
 }
 
 // watchGrowth runs work under a context it cancels, with the reason as the
-// cause, when measure fails or reports more bytes than limit. Both are read
-// at every sample, so a limit a reload moves reaches a stage already
-// running. A Git child exits with its context, so nothing keeps growing
-// after that; the samples run four times a second because a fetch can
-// write fast.
-func watchGrowth(ctx context.Context, limit func() int64, measure func() (int64, error), work func(context.Context) error) error {
+// cause, when measure fails, reports more bytes than limit, or stop returns
+// an error. All three are read at every sample, so a limit a reload moves and
+// a floor the volume crosses reach a stage that is already running. A Git
+// child exits with its context, so nothing keeps growing after that; the
+// samples run four times a second because a fetch can write fast.
+func watchGrowth(ctx context.Context, stop func() error, limit func() int64, measure func() (int64, error), work func(context.Context) error) error {
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 	done, stopped := make(chan struct{}), make(chan struct{})
@@ -78,6 +83,10 @@ func watchGrowth(ctx context.Context, limit func() int64, measure func() (int64,
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
+				if cause := stop(); cause != nil {
+					cancel(cause)
+					return
+				}
 				size, err := measure()
 				if err != nil {
 					cancel(err)

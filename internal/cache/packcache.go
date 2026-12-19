@@ -290,6 +290,9 @@ func (l *Lease) StorePack(key []byte, snapshot protocol.Snapshot, source string)
 	if limit <= 0 || len(key) != 32 {
 		return false, nil
 	}
+	if l.store.diskLow() {
+		return false, nil // a volume this close to full takes nothing new
+	}
 	tag := snapshotTag(snapshot)
 	l.store.mu.Lock()
 	l.store.observeSnapshotLocked(l.entry, snapshot)

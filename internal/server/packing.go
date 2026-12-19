@@ -530,12 +530,14 @@ func (s *Server) prepareObjects(ctx context.Context, identity, site string, fetc
 	scope := s.store.Key(identity)
 	defer func() {
 		// An expected outcome of an earlier failure, not a new one.
-		deferred := errors.Is(err, errGenerationBackoff) || errors.Is(err, cache.ErrHydrationBackoff)
+		deferred := errors.Is(err, errGenerationBackoff) || errors.Is(err, cache.ErrHydrationBackoff) || errors.Is(err, cache.ErrDiskLow)
 		stage := phase
 		if errors.Is(err, errGenerationBackoff) {
 			stage = "generation_backoff"
 		} else if errors.Is(err, cache.ErrHydrationBackoff) {
 			stage = "hydration_backoff"
+		} else if errors.Is(err, cache.ErrDiskLow) {
+			stage = "disk_floor"
 		}
 		attrs := []slog.Attr{slog.String("phase", stage), slog.String("cache_key", scope),
 			slog.Int("want_count", len(fetch.Wants)), slog.Int("have_count", len(fetch.Haves)), slog.Int64("duration_ms", time.Since(started).Milliseconds())}

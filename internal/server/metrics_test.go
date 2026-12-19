@@ -77,6 +77,7 @@ func TestMetricsDescribeRepositoriesWithoutNamingThem(t *testing.T) {
 		"gitcdn_hydration_backoff_repositories":                     0,
 		"gitcdn_maintenance_backoff_repositories":                   0,
 		"gitcdn_git_memory_kills_total":                             0,
+		"gitcdn_disk_floor_bytes":                                   0,
 	} {
 		require.Contains(t, values, name)
 		require.Equal(t, want, values[name], name)

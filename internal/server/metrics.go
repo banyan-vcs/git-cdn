@@ -63,6 +63,7 @@ func (s *Server) writeMetrics(w io.Writer) {
 	if free, err := s.store.DiskFree(); err == nil {
 		gauge("gitcdn_disk_free_bytes", free)
 	}
+	gauge("gitcdn_disk_floor_bytes", s.store.MinFreeDiskBytes())
 	gauge("gitcdn_repositories", overview.Repositories)
 	gauge("gitcdn_repository_bytes_largest", overview.Largest)
 	labeled("gitcdn_repository_bytes_quantile", "quantile", "0.5", overview.Median)

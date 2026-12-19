@@ -94,6 +94,7 @@ site prefix in multi-site mode.
 | `max_requests_per_second` | 256 | Instance-wide rate, with an initial burst of the same size; requests over it queue for up to five seconds, four bursts at most |
 | `max_temp_response_bytes` | 4 GiB | Total bytes in unfinished local responses, released after file deletion |
 | `max_pack_cache_bytes` | 1 GiB | Per-repository budget for verbatim response-pack reuse; `0` applies the default, a negative value disables it |
+| `min_free_disk_bytes` | 0 (off) | Free space the cache volume must keep; below it the node stops hydrating, storing response packs and rewriting packs, and passes requests upstream until space returns |
 | `write_idle_timeout` | 30s | Deadline for each write/flush — each 64 KiB slice of a stored pack that the connection sends itself included — and for each read of a request body; progressing transfers refresh it |
 | `request_timeout` | 10m | Total Git request deadline over HTTP, including input, origin access and transfer. Over SSH it is the time without traffic or local work |
 | `fetch_timeout` | 2m | Deadline for each hydration operation; a hydration that fails or runs out of time backs the repository off before the next attempt |
@@ -423,8 +424,10 @@ what the other figures describe:
   last hydration, GC, repack or reconciliation failed and whose retry is
   still waiting.
 - `gitcdn_pack_cache_bytes` is held by response-pack entries,
-  `gitcdn_disk_free_bytes` is the free space on the cache volume, and
-  `gitcdn_process_start_time_seconds` is when the process started.
+  `gitcdn_disk_free_bytes` is the free space on the cache volume,
+  `gitcdn_disk_floor_bytes` is the `min_free_disk_bytes` floor it is held
+  against, and `gitcdn_process_start_time_seconds` is when the process
+  started.
 
 These are counted when `/metrics` is scraped, so they are as fresh as the
 scrape. On a busy node the count holds the store lock for the pass over the

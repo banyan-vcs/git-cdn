@@ -87,6 +87,10 @@ func (s *Server) ApplyConfig(next config.Config) (applied, restart []ConfigChang
 		s.store.SetPackCacheBytes(next.MaxPackCacheBytes)
 		applied = append(applied, change("max_pack_cache_bytes", current, next.MaxPackCacheBytes))
 	}
+	if current := s.store.MinFreeDiskBytes(); next.MinFreeDiskBytes != current {
+		s.store.SetMinFreeDiskBytes(next.MinFreeDiskBytes)
+		applied = append(applied, change("min_free_disk_bytes", current, next.MinFreeDiskBytes))
+	}
 	if current := s.responses.currentLimit(); next.MaxTempResponseBytes != current {
 		s.responses.setLimit(next.MaxTempResponseBytes)
 		applied = append(applied, change("max_temp_response_bytes", current, next.MaxTempResponseBytes))
@@ -289,7 +293,10 @@ type adminStatus struct {
 	Cache             adminCache    `json:"cache"`
 	Cgroup            cgroup.Status `json:"cgroup"`
 	DiskFreeBytes     *int64        `json:"disk_free_bytes"`
-	Totals            adminTotals   `json:"totals"`
+	// MinFreeDiskBytes is the floor the free bytes are held against; zero
+	// means the node does not judge the volume.
+	MinFreeDiskBytes int64       `json:"min_free_disk_bytes"`
+	Totals           adminTotals `json:"totals"`
 }
 
 type adminAck struct {
@@ -317,6 +324,7 @@ func (s *Server) adminStatus(w http.ResponseWriter, r *http.Request) {
 		Cache:             adminCache{Entries: stats.Entries, Bytes: stats.Bytes, MaxBytes: stats.MaxBytes, ReservedBytes: stats.ReservedBytes},
 		Cgroup:            s.git.Cgroups(),
 		DiskFreeBytes:     diskFree,
+		MinFreeDiskBytes:  s.store.MinFreeDiskBytes(),
 		Totals: adminTotals{LocalRequests: s.local.Load(), PassthroughRequests: s.proxied.Load(), HydratedRepositories: s.hydrated.Load(),
 			RejectedRequests: s.rejected.Load(), PackCacheHits: s.packHits.Load()},
 	})

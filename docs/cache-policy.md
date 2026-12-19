@@ -105,6 +105,8 @@ The persistent budget excludes directory/block overhead, store infrastructure an
 
 Concurrent staging and response files need additional space. These limits are admission controls, not a filesystem quota on the entire cache directory. Track disk usage in addition to exported cache metrics. Request admission and transfer deadlines bound active responses; see [HTTP security](http-security.md).
 
+`min_free_disk_bytes` puts a floor under the free space of the cache volume; it is off by default. Below it the node stops growing the cache: missing roots are not fetched, responses are not stored for reuse, and idle repositories are neither repacked nor collected — a rewrite needs room for a second copy of its objects. Requests pass through upstream as they do during backoff, and nothing backs off: the state is the volume's, not a repository's. A fetch or a rewrite already running when the volume reaches the floor stops at its next growth check: the hydration leaves nothing behind and passes the request through, and the rewrite retries under its backoff. The floor evicts nothing. `max_cache_bytes` stays the control over how much of the volume the cache holds; a node that sits at its floor has a budget larger than its volume. Entering and leaving the state are logged, `/status` reports the floor beside the free bytes, and `gitcdn_disk_floor_bytes` exports it so an alert can compare it with `gitcdn_disk_free_bytes`.
+
 ## Metrics and verification
 
 Metrics expose cache bytes, capacity, pending reservation bytes, managed entries, eviction count and evicted bytes. Local tests cover LRU order, restart recovery, a smaller startup budget, active/waiting leases, concurrent admission, oversized fallback, growing staging cancellation and refetch after eviction.
