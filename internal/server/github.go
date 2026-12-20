@@ -30,7 +30,7 @@ func (s *Server) normalizeGitHubNotFound(r *http.Request, rt route, response *ht
 		return false
 	}
 	request.Header.Set("Accept", "application/vnd.github+json")
-	request.Header.Set("User-Agent", "git-cdn/0.1")
+	request.Header.Set("User-Agent", userAgent)
 	// This public owner lookup must never receive the caller's Git credentials.
 	metadata, err := s.pools.Load().client.Do(request)
 	if err != nil {

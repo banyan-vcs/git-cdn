@@ -19,12 +19,29 @@ type scopePayload struct {
 	LastAccess time.Time `json:"last_access"`
 }
 
+// scopesSort is the order --sort asks for. The flag refuses any other
+// value: one that fell through left the default order, which then looked
+// like the order that was asked for.
+type scopesSort string
+
+func (s *scopesSort) String() string { return string(*s) }
+
+func (s *scopesSort) Type() string { return "bytes|access" }
+
+func (s *scopesSort) Set(value string) error {
+	if value != "bytes" && value != "access" {
+		return fmt.Errorf("must be bytes or access, got %q", value)
+	}
+	*s = scopesSort(value)
+	return nil
+}
+
 func newScopesCommand() *cobra.Command {
 	var (
 		addr    string
 		timeout time.Duration
 		asJSON  bool
-		sortBy  string
+		sortBy  scopesSort = "bytes"
 		limit   int
 	)
 	cmd := &cobra.Command{
@@ -71,7 +88,7 @@ func newScopesCommand() *cobra.Command {
 		},
 	}
 	addAdminFlags(cmd, &addr, &timeout, &asJSON)
-	cmd.Flags().StringVar(&sortBy, "sort", "bytes", "Sort by bytes or access")
+	cmd.Flags().Var(&sortBy, "sort", "Sort by bytes or access")
 	cmd.Flags().IntVar(&limit, "limit", 0, "Show at most N scopes (0 = all)")
 	return cmd
 }

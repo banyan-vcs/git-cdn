@@ -199,14 +199,6 @@ func (w *nodeWork) gitBreakdown() string {
 	return strings.Join(parts, ", ")
 }
 
-func (w *nodeWork) passedCount() int {
-	var n int
-	for _, count := range w.passed {
-		n += count
-	}
-	return n
-}
-
 func (w *nodeWork) passedReasons() string {
 	var reasons []string
 	for reason, count := range w.passed {

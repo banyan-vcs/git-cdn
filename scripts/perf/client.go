@@ -150,7 +150,6 @@ func packetCommand(data []byte, encoding string) string {
 		if err != nil {
 			return ""
 		}
-		data = data[:0]
 		buffer := make([]byte, 128)
 		n, _ := io.ReadFull(reader, buffer)
 		data = buffer[:n]

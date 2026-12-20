@@ -8,5 +8,5 @@ import (
 )
 
 func lockDirectory(path string) (*os.File, error) {
-	return nil, fmt.Errorf("cache locking requires Linux or macOS")
+	return nil, fmt.Errorf("cache locking requires Linux, macOS or Windows")
 }

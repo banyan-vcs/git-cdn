@@ -230,6 +230,11 @@ func cgroup2Mount() (string, error) {
 	return "", ErrUnsupported
 }
 
+// daemonGroup takes the service process when it starts in the parent: a
+// control group that hands the cpu and memory controllers down to its
+// children cannot hold processes of its own.
+const daemonGroup = "daemon"
+
 // leaveToChild moves the service out of the parent into a child of it, so
 // that the parent holds no process of this service.
 func leaveToChild(parent string) error {
@@ -245,13 +250,9 @@ func leaveToChild(parent string) error {
 
 // missingControllers names the controllers the children of dir lack.
 func missingControllers(dir string) ([]string, error) {
-	current, err := os.ReadFile(filepath.Join(dir, "cgroup.subtree_control"))
+	have, err := enabledControllers(dir)
 	if err != nil {
 		return nil, err
-	}
-	have := map[string]bool{}
-	for _, name := range strings.Fields(string(current)) {
-		have[strings.TrimPrefix(name, "+")] = true
 	}
 	var missing []string
 	for _, controller := range controllers {
