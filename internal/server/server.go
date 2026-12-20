@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"net/url"
 	"runtime/debug"
-	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -100,12 +99,17 @@ func newOriginPools(transport *http.Transport, concurrency int, headerTimeout ti
 		client: &http.Client{Transport: probes, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
 }
 
+// closeIdle releases the connections of a pair that takes no new request.
+func (p *originPools) closeIdle() {
+	p.transport.CloseIdleConnections()
+	p.probes.CloseIdleConnections()
+}
+
 // swapPools installs a new pair and releases the idle connections of the
 // old one. A request in flight holds its own reference and finishes on it.
 func (s *Server) swapPools(next *originPools) {
 	if old := s.pools.Swap(next); old != nil {
-		old.transport.CloseIdleConnections()
-		old.probes.CloseIdleConnections()
+		old.closeIdle()
 	}
 }
 
@@ -192,9 +196,7 @@ func New(c config.Config, logger *slog.Logger) (*Server, error) {
 	s.requests.Store(newRequestLimiter(c.MaxConcurrentRequests, c.MaxRequestsPerSecond))
 	s.tune.Store(tune)
 	s.probes.init(parseProbeTTL(c.AuthProbeCacheTTL))
-	// Every concurrent stream may hold one block and queue two more; the
-	// pool follows the configured concurrency so raising the limits does
-	// not leave a fast broadcast waiting on slow readers' slots.
+	// Streams that may broadcast at once: HTTP requests and SSH sessions.
 	streams := c.MaxConcurrentRequests
 	if c.SSH != nil {
 		streams += c.SSH.MaxConnections * sshSessionsPerConnection
@@ -221,10 +223,7 @@ func New(c config.Config, logger *slog.Logger) (*Server, error) {
 	for id, upstream := range upstreams {
 		s.upstreams[id], _ = url.Parse(strings.TrimSuffix(upstream.URL, "/"))
 	}
-	for i := range s.config.AuthHeaders {
-		s.config.AuthHeaders[i] = http.CanonicalHeaderKey(s.config.AuthHeaders[i])
-	}
-	sort.Strings(s.config.AuthHeaders)
+	s.config.AuthHeaders = normalizeHeaders(s.config.AuthHeaders)
 	s.proxyAllow = append(append([]string{}, proxyHeaders...), s.config.AuthHeaders...)
 	// Last, so a start that cannot confine Git has built nothing it must
 	// take back except the store.
@@ -281,9 +280,7 @@ func outboundTransport(c config.Config, concurrency int, headerTimeout time.Dura
 
 // Close must be called after the HTTP server has stopped handling requests.
 func (s *Server) Close() error {
-	pools := s.pools.Load()
-	pools.transport.CloseIdleConnections()
-	pools.probes.CloseIdleConnections()
+	s.pools.Load().closeIdle()
 	s.probes.stopJanitor()
 	// Pumps stop and detach their subscribers, so in-flight transfers fall
 	// back to their own file reads instead of truncating.

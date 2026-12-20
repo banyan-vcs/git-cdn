@@ -113,8 +113,6 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "node is draining", http.StatusServiceUnavailable)
 		return
 	}
-	// Overload queues briefly instead of rejecting: Git never retries a 503,
-	// so a burst that exceeds the limits for a moment would fail the clone.
 	// The limiter is captured for the release: a reload may swap it while
 	// this request runs, and releasing into a different one would corrupt
 	// its accounting. The in-flight count is taken before admission, so a
@@ -242,18 +240,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-GitCDN-Cache-Status", status)
 	if s.probes.TTL() > 0 {
-		if authCached {
-			w.Header().Set("X-GitCDN-Auth-Cache", "HIT")
-		} else {
-			w.Header().Set("X-GitCDN-Auth-Cache", "LIVE")
-		}
+		w.Header().Set("X-GitCDN-Auth-Cache", authCacheStatus)
 	}
 	if s.store.PackCacheBytes() > 0 {
-		if packHit {
-			w.Header().Set("X-GitCDN-Pack-Cache", "HIT")
-		} else {
-			w.Header().Set("X-GitCDN-Pack-Cache", "MISS")
-		}
+		w.Header().Set("X-GitCDN-Pack-Cache", hitOrMiss(packHit))
 	}
 	w.Header().Set("Content-Length", strconv.FormatInt(info.Size(), 10))
 	s.local.Add(1)

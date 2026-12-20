@@ -3,7 +3,8 @@ package server
 import (
 	"fmt"
 	"io"
-	"sort"
+	"maps"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -107,10 +108,5 @@ func windowLabel(window time.Duration) string {
 }
 
 func sortedSites(sites map[string]cache.SiteTotals) []string {
-	names := make([]string, 0, len(sites))
-	for name := range sites {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-	return names
+	return slices.Sorted(maps.Keys(sites))
 }

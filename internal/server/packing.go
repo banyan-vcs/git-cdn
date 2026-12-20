@@ -305,10 +305,10 @@ func (g *generationFailures) done(key string) {
 	g.mu.Unlock()
 }
 
-// recordGenerationFailure backs off a generation that failed on the
-// authoritative path. Neither a canceled caller nor an exhausted spool
-// budget says the response cannot be produced: the first is the client's
-// doing, the second frees with other transfers.
+// recordGenerationFailure backs off a generation that failed. Neither a
+// canceled caller nor an exhausted spool budget says the response cannot be
+// produced: the first is the client's doing, the second frees with other
+// transfers.
 func (s *Server) recordGenerationFailure(failure string, err error) {
 	var limit responseLimitError
 	if errors.Is(err, context.Canceled) || errors.As(err, &limit) && limit.reason == "temporary_response_capacity" {
@@ -317,14 +317,21 @@ func (s *Server) recordGenerationFailure(failure string, err error) {
 	s.generations.fail(failure)
 }
 
-// unrecoverableGeneration reports whether a failure on the shared path
-// hydration cannot repair, and therefore must not be retried under the
-// exclusive lease. A response above max_response_bytes is deterministic
-// and is remembered for its key; an exhausted spool budget frees with other
-// transfers and is only left un-retried.
+// unrecoverableGeneration reports whether a failure on the shared path is
+// one hydration cannot repair, so the request is not retried under the
+// exclusive lease: a response above max_response_bytes, or a spool budget
+// other transfers drain.
 func unrecoverableGeneration(err error) bool {
 	var limit responseLimitError
 	return errors.As(err, &limit)
+}
+
+// hitOrMiss is the HIT or MISS a cache header reports.
+func hitOrMiss(hit bool) string {
+	if hit {
+		return "HIT"
+	}
+	return "MISS"
 }
 
 // storedUnderLease serves a stored response entry while a repository lease
@@ -508,13 +515,9 @@ func (s *Server) serveShared(ctx context.Context, lease *cache.Lease, scope stri
 	file, err := s.generateLocal(ctx, lease, scope, snapshot, roots, request, key)
 	if err != nil {
 		if unrecoverableGeneration(err) {
-			// A response that outgrew its limits is not made smaller by
-			// hydrating: skip the exclusive retry. Only the size limit is
-			// deterministic; the spool budget frees with other transfers.
-			var limit responseLimitError
-			if errors.As(err, &limit) && limit.reason == "response_size_limit" {
-				s.generations.fail(failure)
-			}
+			// Hydration would not shrink the response or free the spool
+			// budget, so the exclusive retry is skipped.
+			s.recordGenerationFailure(failure, err)
 			return nil, false, false, err
 		}
 		return nil, false, false, nil
@@ -658,11 +661,7 @@ func (s *Server) prepareObjects(ctx context.Context, identity, site string, fetc
 		}
 		s.generations.done(failure)
 		s.served(scope, site, snapshot)
-		status = "MISS"
-		if hit {
-			status = "HIT"
-		}
-		return file, status, false, nil
+		return file, hitOrMiss(hit), false, nil
 	}
 	if fetch.FullFetch() {
 		phase = "sync_refs"
@@ -714,9 +713,5 @@ func (s *Server) prepareObjects(ctx context.Context, identity, site string, fetc
 	// snapshot, and the debounced call no-ops; partial and incremental
 	// generations schedule their prune through the background path.
 	s.served(scope, site, snapshot)
-	status = "MISS"
-	if hit {
-		status = "HIT"
-	}
-	return file, status, false, nil
+	return file, hitOrMiss(hit), false, nil
 }

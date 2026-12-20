@@ -45,7 +45,7 @@ func newRequestLimiter(concurrency, rate int) *requestLimiter {
 	return &requestLimiter{slots: make(chan struct{}, concurrency), queue: make(chan struct{}, rate*admissionBursts), tokens: float64(rate), rate: rate, updated: time.Now(), changed: make(chan struct{}), wait: admissionWait}
 }
 
-// takeAcquire admits a request at once when both a token and a slot are free.
+// tryAcquire admits a request at once when both a token and a slot are free.
 func (l *requestLimiter) tryAcquire(now time.Time) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -359,14 +359,10 @@ const sendStream = 64 << 10
 // no buffer of this process. A response writer without that path, an
 // HTTP/2 stream, gets the slice copied through Write. It is a type of its
 // own so that only send reaches it: a passthrough body copied to the
-// response writer keeps one deadline per write, as before.
+// response writer keeps one deadline per write.
 type sliceWriter struct {
 	output *idleResponseWriter
 }
-
-// Write is what makes sliceWriter an io.Writer for io.Copy; the slices
-// reach the client through ReadFrom.
-func (s sliceWriter) Write(p []byte) (int, error) { return s.output.Write(p) }
 
 func (s sliceWriter) ReadFrom(src io.Reader) (int64, error) {
 	w := s.output
@@ -388,14 +384,14 @@ func (s sliceWriter) ReadFrom(src io.Reader) (int64, error) {
 
 // send streams the response to the client. A stored file marked direct goes
 // out in slices through the connection's own path; everything else — a
-// broadcast subscription, a file on a TLS listener — is copied as before.
+// broadcast subscription, a file on a TLS listener — is copied.
 func (f *responseFile) send(w *idleResponseWriter) (int64, error) {
 	if !f.direct || f.file == nil {
 		return io.Copy(writerOnly{w}, f)
 	}
 	var total int64
 	for {
-		n, err := io.Copy(sliceWriter{w}, io.LimitReader(f.file, sendStream))
+		n, err := sliceWriter{w}.ReadFrom(io.LimitReader(f.file, sendStream))
 		total += n
 		if err != nil || n < sendStream {
 			return total, err
