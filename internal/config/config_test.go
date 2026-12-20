@@ -109,10 +109,14 @@ func TestOutboundProxyAndCAValidation(t *testing.T) {
 			continue
 		}
 		require.NoError(t, err, "proxy %q was rejected: %v", test.proxy, err)
+		proxy, err := c.OutboundProxy()
+		require.NoError(t, err)
 		if test.proxy == "" {
 			require.Empty(t, c.UpstreamProxy)
+			require.Nil(t, proxy)
 		} else {
 			require.Contains(t, c.UpstreamProxy, "://", "proxy %q lost its scheme", test.proxy)
+			require.Equal(t, c.UpstreamProxy, proxy.String(), "proxy %q did not survive parsing", test.proxy)
 		}
 		require.Equal(t, filepath.Join(home, "certs", "origin.pem"), c.UpstreamCAFile, "the CA path did not expand ~")
 	}

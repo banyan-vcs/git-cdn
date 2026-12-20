@@ -36,7 +36,7 @@ Over SSH, `request_timeout` is a deadline on silence, not on age. Every byte rea
 
 `write_idle_timeout` bounds each write to the client, as it does over HTTP. A client that stops reading is disconnected once one write has waited that long, instead of holding the session until `request_timeout`.
 
-On a stop signal the SSH listener closes first and running sessions get fifteen seconds to finish, the same window HTTP responses get; what is still running then is closed. Origin connections follow `upstream_proxy` like every other origin connection (see [Configuration](configuration.md#outbound-proxy-and-private-ca)).
+On a stop signal the SSH listener closes first and running sessions get fifteen seconds to finish, the same window HTTP responses get; what is still running then is closed. Origin connections follow `upstream_proxy` like every other origin connection: a loopback origin is dialed directly, and an `https` proxy is verified against `upstream_ca_file` (see [Configuration](configuration.md#outbound-proxy-and-private-ca)).
 
 Single mode uses a direct repository path. Multi mode has `ssh.upstreams.<site>` and a leading `site/` path component. `path_prefix` prepends a fixed origin path. Repository case and optional `.git` aliases are preserved and normalized. Both SCP-style and `ssh://` client URLs work; paths are validated and forwarded relative to the configured origin.
 

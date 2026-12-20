@@ -435,7 +435,10 @@ func (c *Config) validateCredentialHosts(upstreams map[string]Upstream) error {
 	return nil
 }
 
-// IsLoopbackHost permits plaintext development traffic without resolving remote DNS names.
+// IsLoopbackHost reports whether a host is the machine itself: a loopback
+// address or the name localhost, without resolving any other name. It
+// needs no TLS, and an origin there is never sent through the outbound
+// proxy, as with proxy variables from the environment.
 func IsLoopbackHost(host string) bool {
 	return strings.EqualFold(host, "localhost") || net.ParseIP(host).IsLoopback()
 }

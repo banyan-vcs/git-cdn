@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/binary"
 	"errors"
@@ -14,17 +15,32 @@ import (
 	"net/url"
 	"strconv"
 	"time"
+
+	"gitlab.com/banyan-vcs/git-cdn/internal/config"
 )
 
 // proxyHandshake bounds the exchange with the proxy itself; the tunnel
 // that follows inherits the connection's normal deadlines.
 const proxyHandshake = 15 * time.Second
 
+// outbound is how this frontend reaches origins: through proxy where one
+// is configured, with the certificate of an https proxy verified against
+// roots — nil names the system roots.
+type outbound struct {
+	proxy *url.URL
+	roots *x509.CertPool
+}
+
 // dialOrigin opens the TCP connection to the origin, directly or through
 // the configured outbound proxy. HTTP proxies are crossed with CONNECT and
 // SOCKS5 proxies with a username/password-capable handshake; both leave a
-// plain byte stream, which is what the SSH transport needs.
-func dialOrigin(ctx context.Context, proxy *url.URL, address string) (net.Conn, error) {
+// plain byte stream, which is what the SSH transport needs. A loopback
+// origin is dialed directly, the way the HTTP transport reaches it.
+func dialOrigin(ctx context.Context, out outbound, address string) (net.Conn, error) {
+	proxy := out.proxy
+	if host, _, err := net.SplitHostPort(address); err == nil && config.IsLoopbackHost(host) {
+		proxy = nil
+	}
 	dialer := &net.Dialer{Timeout: proxyHandshake}
 	if proxy == nil {
 		return dialer.DialContext(ctx, "tcp", address)
@@ -38,7 +54,7 @@ func dialOrigin(ctx context.Context, proxy *url.URL, address string) (net.Conn, 
 			_ = conn.SetDeadline(time.Now().Add(proxyHandshake))
 		}
 		if proxy.Scheme == "http" || proxy.Scheme == "https" {
-			return connectTunnel(ctx, conn, proxy, address)
+			return connectTunnel(ctx, conn, proxy, address, out.roots)
 		}
 		return socks5Tunnel(conn, proxy, address)
 	}()
@@ -52,11 +68,12 @@ func dialOrigin(ctx context.Context, proxy *url.URL, address string) (net.Conn, 
 
 // connectTunnel crosses an HTTP proxy with CONNECT. An https proxy is
 // upgraded to TLS first; credentials travel in Proxy-Authorization.
-func connectTunnel(ctx context.Context, conn net.Conn, proxy *url.URL, address string) (net.Conn, error) {
+func connectTunnel(ctx context.Context, conn net.Conn, proxy *url.URL, address string, roots *x509.CertPool) (net.Conn, error) {
 	if proxy.Scheme == "https" {
-		// The certificate presented by the proxy is verified against the
-		// system roots, as any other TLS connection.
-		secure := tls.Client(conn, &tls.Config{ServerName: proxy.Hostname(), MinVersion: tls.VersionTLS12})
+		// The proxy's certificate is verified as an HTTPS origin's is:
+		// against upstream_ca_file where that is set, against the system
+		// roots otherwise.
+		secure := tls.Client(conn, &tls.Config{ServerName: proxy.Hostname(), MinVersion: tls.VersionTLS12, RootCAs: roots})
 		if err := secure.HandshakeContext(ctx); err != nil {
 			return nil, err
 		}

@@ -8,7 +8,6 @@ import (
 	"io"
 	"log/slog"
 	"net"
-	"net/url"
 	"os"
 	"slices"
 	"strings"
@@ -50,7 +49,7 @@ type Server struct {
 	sessionContext   func(context.Context, SessionInfo) context.Context
 	probes           probeFlights
 	authFailures     authThrottle
-	outboundProxy    *url.URL
+	outbound         outbound
 	// sessions counts the channels being served and live joins them; a
 	// drain waits for these rather than for connections.
 	sessions int
@@ -74,12 +73,17 @@ func New(c config.Config, backend *server.Server, options ...Option) (*Server, e
 	if err != nil {
 		return nil, fmt.Errorf("invalid SSH host key")
 	}
-	g := backend.NativeGit()
-	s := &Server{cfg: c, backend: backend, git: g, signer: signer, slots: make(chan struct{}, c.SSH.MaxConnections), connections: map[net.Conn]bool{}, logger: slog.Default(), refusals: logWindow{window: refusalLogWindow}}
-	if c.UpstreamProxy != "" {
-		// Validated by the configuration loader.
-		s.outboundProxy, _ = url.Parse(c.UpstreamProxy)
+	proxy, err := c.OutboundProxy()
+	if err != nil {
+		return nil, fmt.Errorf("upstream_proxy: %w", err)
 	}
+	roots, err := c.UpstreamRoots()
+	if err != nil {
+		return nil, err
+	}
+	g := backend.NativeGit()
+	s := &Server{cfg: c, backend: backend, git: g, signer: signer, slots: make(chan struct{}, c.SSH.MaxConnections), connections: map[net.Conn]bool{}, logger: slog.Default(), refusals: logWindow{window: refusalLogWindow},
+		outbound: outbound{proxy: proxy, roots: roots}}
 	for _, option := range options {
 		option(s)
 	}
@@ -554,7 +558,7 @@ func (s *Server) route(user, repo string) (*origin, error) {
 		repo = path
 	}
 	// The cache ceiling is read per session: a reload may have moved it.
-	o, err := makeOrigin(*settings, user, repo, s.git, s.backend.MaxCacheBytes(), s.outboundProxy)
+	o, err := makeOrigin(*settings, user, repo, s.git, s.backend.MaxCacheBytes(), s.outbound)
 	if err != nil {
 		return nil, err
 	}
