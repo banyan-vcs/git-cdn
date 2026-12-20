@@ -4,12 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"log/slog"
 	"net"
 	"net/http"
 	"os"
 	"os/signal"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -151,6 +153,36 @@ func serve(logger *slog.Logger, path string) error {
 	return run(ctx, stop, logger, path)
 }
 
+// newHTTPServer builds the server behind one listener. net/http reports its
+// own failures through a log.Logger, in plain text; left to its default,
+// they went to stderr beside the structured log. They go into it instead.
+func newHTTPServer(logger *slog.Logger) *http.Server {
+	return &http.Server{
+		ErrorLog:          log.New(httpErrorWriter{logger: logger}, "", 0),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+}
+
+// httpErrorWriter takes what net/http reports about a connection, over
+// HTTP/1 and HTTP/2 alike. A TLS handshake that never started, or a
+// listener that stumbled, is what a port scan or a misconfigured probe
+// leaves: a debug record, which the default level leaves out. A panic the
+// server caught in a handler is a defect of this process and stays
+// visible.
+type httpErrorWriter struct {
+	logger *slog.Logger
+}
+
+func (w httpErrorWriter) Write(p []byte) (int, error) {
+	line := strings.TrimSuffix(string(p), "\n")
+	if strings.HasPrefix(line, "http: panic serving") || strings.HasPrefix(line, "http2: panic serving") {
+		w.logger.Error(line)
+	} else {
+		w.logger.Debug(line)
+	}
+	return len(p), nil
+}
+
 // run serves both frontends until ctx is done — the stop signal, or stop
 // called by a listener that failed — and returns once in-flight transfers
 // had their grace.
@@ -169,7 +201,9 @@ func run(ctx context.Context, stop context.CancelFunc, logger *slog.Logger, path
 		// Loopback-only operations endpoint: status, scopes, drain and
 		// reload. It stops accepting with the other listeners so a
 		// shutdown cuts all entrances at once.
-		adminServer := &http.Server{Handler: handler.AdminHandler(), ReadHeaderTimeout: 10 * time.Second, BaseContext: func(_ net.Listener) context.Context { return ctx }}
+		adminServer := newHTTPServer(logger)
+		adminServer.Handler = handler.AdminHandler()
+		adminServer.BaseContext = func(_ net.Listener) context.Context { return ctx }
 		adminListener, err := net.Listen("tcp", *c.AdminListen)
 		if err != nil {
 			return err
@@ -242,7 +276,10 @@ func run(ctx context.Context, stop context.CancelFunc, logger *slog.Logger, path
 	// failed at the signal instead of after the grace. A client that
 	// disconnects still cancels its own request; Shutdown below bounds the
 	// rest.
-	httpServer := &http.Server{Addr: c.Listen, Handler: handler, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute}
+	httpServer := newHTTPServer(logger)
+	httpServer.Addr = c.Listen
+	httpServer.Handler = handler
+	httpServer.IdleTimeout = 2 * time.Minute
 	listener, err := net.Listen("tcp", c.Listen)
 	if err != nil {
 		return err
