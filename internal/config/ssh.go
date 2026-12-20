@@ -59,7 +59,7 @@ func (s *SSH) Validate() error {
 	}
 	for _, name := range s.AllowedUsers {
 		if !userName.MatchString(name) {
-			return fmt.Errorf("invalid ssh allowed user")
+			return fmt.Errorf("invalid ssh allowed user %q", name)
 		}
 	}
 	if s.MaxConnections == 0 {
@@ -80,46 +80,65 @@ func (s *SSH) Validate() error {
 			return fmt.Errorf("ssh multi mode requires upstreams")
 		}
 	default:
-		return fmt.Errorf("invalid ssh mode")
+		return fmt.Errorf("invalid ssh mode %q", s.Mode)
 	}
+	// Each message names its upstream and the value that failed: with
+	// several upstreams configured, the file alone does not say which
+	// entry is at fault.
 	for name, u := range upstreams {
-		host, port, err := net.SplitHostPort(u.Address)
-		n, parseErr := strconv.Atoi(port)
-		if !upstreamID.MatchString(name) || err != nil || parseErr != nil || n < 1 || n > 65535 || host == "" || strings.ContainsAny(host, " /\\\r\n\x00") {
-			return fmt.Errorf("invalid ssh upstream address")
+		if !upstreamID.MatchString(name) {
+			return fmt.Errorf("invalid ssh upstream id %q", name)
 		}
-		if u.User != "" && !userName.MatchString(u.User) {
-			return fmt.Errorf("invalid ssh upstream user")
-		}
-		if u.KnownHosts == "" {
-			return fmt.Errorf("ssh upstream known_hosts is required")
-		}
-		known, err := ExpandHome(u.KnownHosts)
-		if err != nil {
-			return err
-		}
-		u.KnownHosts = known
-		if u.HostKeyPolicy == "" {
-			u.HostKeyPolicy = SSHHostKeyStrict
-		}
-		if u.HostKeyPolicy != SSHHostKeyStrict && u.HostKeyPolicy != SSHHostKeyAcceptNew {
-			return fmt.Errorf("ssh upstream host_key_policy must be strict or accept-new")
-		}
-		if u.PathPrefix != "" {
-			if err := ValidateRepositoryPath(u.PathPrefix); err != nil {
-				return fmt.Errorf("invalid ssh path_prefix: %w", err)
-			}
-		}
-		if u.CacheIdentityURL != "" {
-			v, err := url.Parse(u.CacheIdentityURL)
-			if err != nil || v.Host == "" || v.User != nil || v.RawQuery != "" || v.Fragment != "" || (v.Scheme != "https" && v.Scheme != "http") {
-				return fmt.Errorf("invalid ssh cache_identity_url")
-			}
+		if err := u.validate(); err != nil {
+			return fmt.Errorf("ssh upstream %q: %w", name, err)
 		}
 		if s.Mode == ModeSingle {
 			s.Upstream = &u
 		} else {
 			s.Upstreams[name] = u
+		}
+	}
+	return nil
+}
+
+// validate checks one upstream and expands its known_hosts path.
+func (u *SSHUpstream) validate() error {
+	host, portText, err := net.SplitHostPort(u.Address)
+	port, parseErr := strconv.Atoi(portText)
+	if err != nil || parseErr != nil || port < 1 || port > 65535 {
+		return fmt.Errorf("address must be host:port with a port from 1 to 65535, got %q", u.Address)
+	}
+	if host == "" || strings.ContainsAny(host, " /\\\r\n\x00") {
+		return fmt.Errorf("invalid host %q", u.Address)
+	}
+	if u.User != "" && !userName.MatchString(u.User) {
+		return fmt.Errorf("invalid user %q", u.User)
+	}
+	if u.KnownHosts == "" {
+		return fmt.Errorf("known_hosts is required")
+	}
+	known, err := ExpandHome(u.KnownHosts)
+	if err != nil {
+		return fmt.Errorf("known_hosts: %w", err)
+	}
+	u.KnownHosts = known
+	if u.HostKeyPolicy == "" {
+		u.HostKeyPolicy = SSHHostKeyStrict
+	}
+	if u.HostKeyPolicy != SSHHostKeyStrict && u.HostKeyPolicy != SSHHostKeyAcceptNew {
+		return fmt.Errorf("host_key_policy must be strict or accept-new, got %q", u.HostKeyPolicy)
+	}
+	if u.PathPrefix != "" {
+		if err := ValidateRepositoryPath(u.PathPrefix); err != nil {
+			return fmt.Errorf("invalid path_prefix: %w", err)
+		}
+	}
+	if u.CacheIdentityURL != "" {
+		v, err := url.Parse(u.CacheIdentityURL)
+		if err != nil || v.Host == "" || v.User != nil || v.RawQuery != "" || v.Fragment != "" || (v.Scheme != "https" && v.Scheme != "http") {
+			// The URL is not repeated: one that failed here may carry
+			// credentials.
+			return fmt.Errorf("invalid cache_identity_url")
 		}
 	}
 	return nil

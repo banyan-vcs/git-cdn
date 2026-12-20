@@ -31,3 +31,37 @@ func TestSSHHostKeyPolicyForMultipleOrigins(t *testing.T) {
 	require.Equal(t, SSHHostKeyStrict, s.Upstreams["pinned"].HostKeyPolicy)
 	require.Equal(t, SSHHostKeyAcceptNew, s.Upstreams["first"].HostKeyPolicy)
 }
+
+// With several upstreams configured, the file alone does not say which
+// entry failed: each message names the upstream and the value at fault.
+func TestSSHValidationErrorsNameTheUpstreamAndValue(t *testing.T) {
+	good := SSHUpstream{Address: "git.example.com:22", KnownHosts: "known"}
+	for _, test := range []struct {
+		name     string
+		upstream SSHUpstream
+		message  string
+	}{
+		{"address without a port", SSHUpstream{Address: "git.example.com", KnownHosts: "known"}, `address must be host:port with a port from 1 to 65535, got "git.example.com"`},
+		{"port out of range", SSHUpstream{Address: "git.example.com:70000", KnownHosts: "known"}, `got "git.example.com:70000"`},
+		{"host with a space", SSHUpstream{Address: "git example.com:22", KnownHosts: "known"}, `invalid host "git example.com:22"`},
+		{"user", SSHUpstream{Address: "git.example.com:22", KnownHosts: "known", User: "-option"}, `invalid user "-option"`},
+		{"known_hosts", SSHUpstream{Address: "git.example.com:22"}, `known_hosts is required`},
+		{"host key policy", SSHUpstream{Address: "git.example.com:22", KnownHosts: "known", HostKeyPolicy: "insecure"}, `host_key_policy must be strict or accept-new, got "insecure"`},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			s := SSH{HostKey: "key", Mode: ModeMulti, Upstreams: map[string]SSHUpstream{"good": good, "broken": test.upstream}}
+			err := s.Validate()
+			require.ErrorContains(t, err, `ssh upstream "broken": `)
+			require.ErrorContains(t, err, test.message)
+		})
+	}
+	s := SSH{HostKey: "key", Mode: ModeMulti, Upstreams: map[string]SSHUpstream{"bad id!": good}}
+	require.EqualError(t, s.Validate(), `invalid ssh upstream id "bad id!"`)
+
+	// A single upstream is the default one.
+	s = SSH{HostKey: "key", Upstream: &SSHUpstream{Address: "git.example.com", KnownHosts: "known"}}
+	require.ErrorContains(t, s.Validate(), `ssh upstream "default": address must be host:port`)
+	// A URL that failed validation is not repeated: it may carry credentials.
+	s = SSH{HostKey: "key", Upstream: &SSHUpstream{Address: "git.example.com:22", KnownHosts: "known", CacheIdentityURL: "https://user:secret@git.example.com"}}
+	require.EqualError(t, s.Validate(), `ssh upstream "default": invalid cache_identity_url`)
+}
