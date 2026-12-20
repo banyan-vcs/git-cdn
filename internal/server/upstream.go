@@ -35,6 +35,10 @@ func (s *Server) headers(r *http.Request) [][2]string {
 // are reported differently; only this one lets the request pass through.
 var errProbeUnusable = errors.New("upstream refs response is not usable")
 
+// userAgent names the node on the requests it makes itself: the refs
+// probe, and the metadata lookup that follows a GitHub challenge.
+const userAgent = "git-cdn/0.1"
+
 func (s *Server) discover(r *http.Request, rt route) (snapshot protocol.Snapshot, upstreamResponse *http.Response, err error) {
 	observedAt := time.Now()
 	status, responseBytes := 0, int64(0)
@@ -61,7 +65,7 @@ func (s *Server) discover(r *http.Request, rt route) (snapshot protocol.Snapshot
 	request.Header.Set("Git-Protocol", "version=2")
 	request.Header.Set("Content-Type", "application/x-git-upload-pack-request")
 	request.Header.Set("Accept-Encoding", "identity")
-	request.Header.Set("User-Agent", "git-cdn/0.1")
+	request.Header.Set("User-Agent", userAgent)
 	response, err := s.pools.Load().client.Do(request)
 	if err != nil {
 		return protocol.Snapshot{}, nil, err

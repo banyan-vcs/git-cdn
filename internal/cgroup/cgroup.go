@@ -17,12 +17,9 @@ import (
 	"sync/atomic"
 )
 
-// The control groups the service keeps below its parent.
+// The control groups the service keeps below its parent. The group the
+// service itself moves into is named where that happens, on Linux.
 const (
-	// daemonGroup takes the service process when it starts in the parent:
-	// a control group that hands the cpu and memory controllers down to
-	// its children cannot hold processes of its own.
-	daemonGroup = "daemon"
 	// gitGroup holds every Git process, so its limits bound them as a
 	// whole, and the repository groups below it.
 	gitGroup = "git"
@@ -272,17 +269,27 @@ func build(parent string, cfg Config) error {
 	return nil
 }
 
-// enableControllers hands the cpu and memory controllers to the children
-// of dir. A controller is left alone when the children already have it.
-func enableControllers(dir string) error {
-	control := filepath.Join(dir, "cgroup.subtree_control")
-	current, err := os.ReadFile(control)
+// enabledControllers reads cgroup.subtree_control of dir and reports
+// which controllers its children have.
+func enabledControllers(dir string) (map[string]bool, error) {
+	current, err := os.ReadFile(filepath.Join(dir, "cgroup.subtree_control"))
 	if err != nil {
-		return writeError(err, control)
+		return nil, err
 	}
 	have := map[string]bool{}
 	for _, name := range strings.Fields(string(current)) {
 		have[strings.TrimPrefix(name, "+")] = true
+	}
+	return have, nil
+}
+
+// enableControllers hands the cpu and memory controllers to the children
+// of dir. A controller is left alone when the children already have it.
+func enableControllers(dir string) error {
+	control := filepath.Join(dir, "cgroup.subtree_control")
+	have, err := enabledControllers(dir)
+	if err != nil {
+		return writeError(err, control)
 	}
 	for _, controller := range controllers {
 		if have[controller] {

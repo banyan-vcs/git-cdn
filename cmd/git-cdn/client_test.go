@@ -132,6 +132,18 @@ func TestScopesCommandShowsHashNotName(t *testing.T) {
 	require.NotContains(t, out, "repo", "a repository name leaked into the scope view")
 }
 
+// An order --sort does not have is refused at the flag. One that fell
+// through left the default order, which looked like the one asked for.
+func TestScopesCommandRefusesAnUnknownSort(t *testing.T) {
+	_, err := runCommand(t, "scopes", "--sort", "names")
+	require.ErrorContains(t, err, `invalid argument "names" for "--sort" flag: must be bytes or access`)
+	server := fakeAdmin(t)
+	for _, order := range []string{"bytes", "access"} {
+		_, err := runCommand(t, "scopes", "--addr", server.URL, "--sort", order)
+		require.NoError(t, err, "order %s was refused", order)
+	}
+}
+
 func TestDrainWaitPollsUntilQuiet(t *testing.T) {
 	server := fakeAdmin(t)
 	// The fake's status reports one active request on the first read and
