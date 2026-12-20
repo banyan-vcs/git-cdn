@@ -224,7 +224,6 @@ func (s *Server) rememberProbe(key string, snapshot protocol.Snapshot) {
 	now := time.Now()
 	if previous, ok := c.entries[key]; ok {
 		c.refs -= len(previous.snapshot.Refs)
-		delete(c.entries, key)
 	}
 	c.entries[key] = probeEntry{snapshot: snapshot, expires: now.Add(c.ttl)}
 	c.refs += len(snapshot.Refs)
@@ -248,10 +247,10 @@ func (s *Server) rememberProbe(key string, snapshot protocol.Snapshot) {
 	}
 }
 
-// startJanitor expires lifetime entries once per lifetime. Expiry used to
-// wait for a lookup of the same key or for the count limit: after a burst
-// across many repositories, every snapshot stayed in memory until one of
-// those happened, which for one-off repositories was never.
+// startJanitor expires lifetime entries once per lifetime. Without it a
+// snapshot leaves only through a lookup of its own key or the count limit,
+// so after a burst across many repositories the snapshot of each one-off
+// repository would stay in memory for good.
 func (c *probeCache) startJanitor() {
 	c.mu.Lock()
 	defer c.mu.Unlock()

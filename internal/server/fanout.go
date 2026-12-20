@@ -14,11 +14,9 @@ import (
 // requests costs one disk read instead of one per response. Memory is hard
 // bounded: every block holds one slot of a fixed semaphore (sized from the
 // configured stream limit, at least fanoutPoolBlocks x fanoutBlockSize),
-// block buffers come from a pooled free list reused across streams — and
-// the pool is elastic: under a soft memory limit the collector drains it
-// instead of counting idle buffers against the budget — while a subscriber
-// whose bounded queue is full detaches and finishes by reading the stored
-// file itself from its own offset, which also keeps detached transfers
+// block buffers come from a pooled free list reused across streams, while a
+// subscriber whose bounded queue is full detaches and finishes by reading the
+// stored file itself from its own offset, which also keeps detached transfers
 // correct when the pump ends first.
 const (
 	fanoutBlockSize  = 64 << 10
