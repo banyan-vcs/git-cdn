@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -333,6 +334,33 @@ func TestReloadRebuildsTheOriginPools(t *testing.T) {
 	// Nothing moved: the pools stay.
 	_, _, _ = reloadNode(t, reload)
 	require.Same(t, after, s.pools.Load())
+}
+
+// A reload applies whole or not at all. The byte ceiling is the one
+// setting whose setter refuses, when scopes in use already exceed the new
+// value: a file that lowers it below what is in use and also raises the
+// admission concurrency leaves the origin pools as they were.
+func TestReloadRefusedByCapacityChangesNothing(t *testing.T) {
+	f := newFixture(t)
+	s, reload, write := newReloadableCDN(t, f, "max_concurrent_requests: 8\n")
+	h := httptest.NewServer(s)
+	t.Cleanup(h.Close)
+	// One fetch caches the repository; a lease keeps its scope in use.
+	responseBody(t, postFetch(t, h.URL, "/gitlab/Group/Repo.git/git-upload-pack", fetchBody(f.tip), testAuthorization, nil))
+	scopes := s.store.Scopes()
+	require.Len(t, scopes, 1)
+	busy, err := s.store.Acquire(context.Background(), scopes[0].Scope)
+	require.NoError(t, err)
+	t.Cleanup(busy.Release)
+	before, limit := s.pools.Load(), s.store.Stats().MaxBytes
+
+	write("max_concurrent_requests: 16\nmax_cache_bytes: 1\n")
+	status, body := adminJSON(t, http.MethodPost, reload)
+	require.EqualValues(t, http.StatusInternalServerError, status)
+	require.Contains(t, fmt.Sprint(body["error"]), "capacity")
+	require.Same(t, before, s.pools.Load(), "a refused reload replaced the origin pools")
+	require.Equal(t, 8, s.pools.Load().transport.MaxConnsPerHost)
+	require.Equal(t, limit, s.store.Stats().MaxBytes)
 }
 
 // Two reloads at once are serialized. Unserialized, each would diff against

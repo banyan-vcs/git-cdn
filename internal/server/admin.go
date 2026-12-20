@@ -57,31 +57,40 @@ type ConfigChange struct {
 // already be validated. Comparisons run against the live components, not
 // the startup file, so repeated reloads diff correctly. Reloads are
 // serialized: two at once would interleave their writes into the
-// components and diff against a mixed state.
+// components and diff against a mixed state. A reload that cannot be
+// applied whole changes nothing.
 func (s *Server) ApplyConfig(next config.Config) (applied, restart []ConfigChange, err error) {
 	s.reload.Lock()
 	defer s.reload.Unlock()
 	change := func(field string, old, new any) ConfigChange {
 		return ConfigChange{Field: field, Old: formatValue(old), New: formatValue(new)}
 	}
-	// The origin pools go first: building a pair is the only step that can
-	// fail, and nothing else has been touched if it does. The pool follows
-	// the admission concurrency and the response-header timeout, so both
-	// of those reach the origin connections, not only the request contexts.
+	// The steps run in the order they can fail, so a refused reload leaves
+	// nothing half-applied. The origin pools are built first: building a
+	// pair touches nothing. The byte ceiling follows, the one setter that
+	// refuses, when scopes in use already exceed it. Then the pools go in,
+	// and the setters after them cannot fail.
 	tune := newTuning(next)
 	headerTimeout := max(responseHeaderFloor, tune.AuthTimeout)
+	var pools *originPools
 	if pool := s.pools.Load(); pool.concurrency != next.MaxConcurrentRequests || pool.headerTimeout != headerTimeout {
-		replacement, err := outboundTransport(s.config, next.MaxConcurrentRequests, headerTimeout)
+		// The pool follows the admission concurrency and the response-header
+		// timeout, so both of those reach the origin connections, not only
+		// the request contexts.
+		transport, err := outboundTransport(s.config, next.MaxConcurrentRequests, headerTimeout)
 		if err != nil {
 			return nil, nil, err
 		}
-		s.swapPools(newOriginPools(replacement, next.MaxConcurrentRequests, headerTimeout))
+		pools = newOriginPools(transport, next.MaxConcurrentRequests, headerTimeout)
 	}
 	if stats := s.store.Stats(); next.MaxCacheBytes != stats.MaxBytes {
 		if err := s.store.SetMaxBytes(next.MaxCacheBytes); err != nil {
 			return nil, nil, err
 		}
 		applied = append(applied, change("max_cache_bytes", stats.MaxBytes, next.MaxCacheBytes))
+	}
+	if pools != nil {
+		s.swapPools(pools)
 	}
 	if current := s.store.PackCacheBytes(); next.MaxPackCacheBytes != current {
 		s.store.SetPackCacheBytes(next.MaxPackCacheBytes)
