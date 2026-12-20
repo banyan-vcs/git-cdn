@@ -2,13 +2,11 @@ package server
 
 import (
 	"context"
-	"crypto/x509"
 	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
-	"os"
 	"runtime/debug"
 	"sort"
 	"strings"
@@ -256,30 +254,24 @@ func outboundTransport(c config.Config, concurrency int, headerTimeout time.Dura
 	t.DisableCompression = true
 	t.ResponseHeaderTimeout = headerTimeout
 	t.MaxConnsPerHost = concurrency
-	if c.UpstreamProxy != "" {
-		proxy, err := url.Parse(c.UpstreamProxy)
-		if err != nil {
-			return nil, fmt.Errorf("upstream_proxy: %w", err)
-		}
-		// http.ProxyURL would send every request to the proxy. A loopback
-		// origin shares the host with this process and is never proxied,
-		// as with proxy variables from the environment.
+	proxy, err := c.OutboundProxy()
+	if err != nil {
+		return nil, fmt.Errorf("upstream_proxy: %w", err)
+	}
+	if proxy != nil {
+		// http.ProxyURL would send every request to the proxy.
 		t.Proxy = func(request *http.Request) (*url.URL, error) {
-			if host := request.URL.Hostname(); host == "localhost" || net.ParseIP(host).IsLoopback() {
+			if config.IsLoopbackHost(request.URL.Hostname()) {
 				return nil, nil
 			}
 			return proxy, nil
 		}
 	}
-	if c.UpstreamCAFile != "" {
-		pem, err := os.ReadFile(c.UpstreamCAFile)
-		if err != nil {
-			return nil, fmt.Errorf("upstream_ca_file: %w", err)
-		}
-		roots := x509.NewCertPool()
-		if !roots.AppendCertsFromPEM(pem) {
-			return nil, fmt.Errorf("upstream_ca_file contains no PEM certificates")
-		}
+	roots, err := c.UpstreamRoots()
+	if err != nil {
+		return nil, err
+	}
+	if roots != nil {
 		// Keep the clone's protocol negotiation; only the roots change.
 		t.TLSClientConfig = t.TLSClientConfig.Clone()
 		t.TLSClientConfig.RootCAs = roots

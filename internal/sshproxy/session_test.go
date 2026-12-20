@@ -2,14 +2,18 @@ package sshproxy
 
 import (
 	"context"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/pem"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -17,7 +21,9 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"gitlab.com/banyan-vcs/git-cdn/internal/config"
 	"gitlab.com/banyan-vcs/git-cdn/internal/protocol"
+	"golang.org/x/crypto/ssh/knownhosts"
 )
 
 // The session clock bounds a connection by silence: activity restarts it,
@@ -238,18 +244,24 @@ func roundTrip(t *testing.T, conn net.Conn) {
 	require.Equal(t, message, string(buffer))
 }
 
-func TestDialOriginThroughHTTPConnectProxy(t *testing.T) {
-	target := echoOrigin(t)
-	var requests atomic.Int32
-	var authorization atomic.Value
-	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		requests.Add(1)
+// remoteOrigin names an origin that is not on this host. A loopback origin
+// is dialed directly even with a proxy configured, so the proxies in these
+// tests are asked for this one; each stands in front of the echo origin,
+// wherever the request told it to reach.
+const remoteOrigin = "origin.example:29418"
+
+// connectProxy is an HTTP proxy, not started yet, that tunnels every
+// CONNECT to target, whichever origin the request names. on sees each
+// request before its tunnel opens.
+func connectProxy(t *testing.T, target string, on func(*http.Request)) *httptest.Server {
+	t.Helper()
+	return httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodConnect {
 			http.Error(w, "CONNECT only", http.StatusMethodNotAllowed)
 			return
 		}
-		authorization.Store(r.Header.Get("Proxy-Authorization"))
-		upstream, err := net.Dial("tcp", r.Host)
+		on(r)
+		upstream, err := net.Dial("tcp", target)
 		if err != nil {
 			http.Error(w, "unreachable", http.StatusBadGateway)
 			return
@@ -267,11 +279,22 @@ func TestDialOriginThroughHTTPConnectProxy(t *testing.T) {
 		}()
 		io.Copy(client, upstream)
 	}))
+}
+
+func TestDialOriginThroughHTTPConnectProxy(t *testing.T) {
+	target := echoOrigin(t)
+	var requests atomic.Int32
+	var authorization atomic.Value
+	proxy := connectProxy(t, target.String(), func(r *http.Request) {
+		requests.Add(1)
+		authorization.Store(r.Header.Get("Proxy-Authorization"))
+	})
+	proxy.Start()
 	defer proxy.Close()
 	settings, err := url.Parse(proxy.URL)
 	require.NoError(t, err)
 	settings.User = url.UserPassword("gitcdn", "secret")
-	conn, err := dialOrigin(context.Background(), settings, target.String())
+	conn, err := dialOrigin(context.Background(), outbound{proxy: settings}, remoteOrigin)
 	require.NoError(t, err)
 	roundTrip(t, conn)
 	require.EqualValues(t, 1, requests.Load())
@@ -283,19 +306,62 @@ func TestDialOriginThroughHTTPConnectProxy(t *testing.T) {
 	}))
 	defer refusing.Close()
 	settings, _ = url.Parse(refusing.URL)
-	_, err = dialOrigin(context.Background(), settings, target.String())
+	_, err = dialOrigin(context.Background(), outbound{proxy: settings}, remoteOrigin)
 	require.Error(t, err)
 
-	// Without a proxy the origin is dialed directly.
-	conn, err = dialOrigin(context.Background(), nil, target.String())
+	// A loopback origin shares the host with this process and is dialed
+	// directly, with a proxy configured and without one.
+	settings, _ = url.Parse(proxy.URL)
+	conn, err = dialOrigin(context.Background(), outbound{proxy: settings}, target.String())
 	require.NoError(t, err)
 	roundTrip(t, conn)
-	require.EqualValues(t, 1, requests.Load(), "a direct dial went through the proxy")
+	conn, err = dialOrigin(context.Background(), outbound{}, target.String())
+	require.NoError(t, err)
+	roundTrip(t, conn)
+	require.EqualValues(t, 1, requests.Load(), "a loopback origin was sent through the proxy")
+}
+
+// An https proxy is verified the way an HTTPS origin is: against
+// upstream_ca_file where that is set, against the system roots otherwise.
+func TestDialOriginVerifiesHTTPSProxyAgainstUpstreamCA(t *testing.T) {
+	target := echoOrigin(t)
+	proxy := connectProxy(t, target.String(), func(*http.Request) {})
+	proxy.StartTLS()
+	defer proxy.Close()
+	settings, err := url.Parse(proxy.URL)
+	require.NoError(t, err)
+	require.Equal(t, "https", settings.Scheme)
+
+	// The test proxy's certificate is signed by its own authority.
+	_, err = dialOrigin(context.Background(), outbound{proxy: settings}, remoteOrigin)
+	require.ErrorAs(t, err, &x509.UnknownAuthorityError{})
+
+	bundle := filepath.Join(t.TempDir(), "origin-ca.pem")
+	require.NoError(t, os.WriteFile(bundle, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: proxy.Certificate().Raw}), 0600))
+	roots, err := (config.Config{UpstreamCAFile: bundle}).UpstreamRoots()
+	require.NoError(t, err)
+	conn, err := dialOrigin(context.Background(), outbound{proxy: settings, roots: roots}, remoteOrigin)
+	require.NoError(t, err)
+	roundTrip(t, conn)
+}
+
+// A path prefix joins the repository path with one slash, whichever way
+// the prefix was written.
+func TestMakeOriginJoinsThePathPrefixWithOneSlash(t *testing.T) {
+	signer, _ := hostKey(t, t.TempDir(), "key")
+	known := filepath.Join(t.TempDir(), "known_hosts")
+	require.NoError(t, os.WriteFile(known, []byte(knownhosts.Line([]string{"git.example"}, signer.PublicKey())+"\n"), 0600))
+	for _, prefix := range []string{"mirror", "mirror/"} {
+		o, err := makeOrigin(config.SSHUpstream{Address: "git.example:22", KnownHosts: known, PathPrefix: prefix}, "git", "Group/Repo.git", nil, 0, outbound{})
+		require.NoError(t, err, "prefix %q", prefix)
+		require.Equal(t, "mirror/Group/Repo.git", o.repo, "prefix %q", prefix)
+	}
 }
 
 // socks5Origin is a SOCKS5 proxy that optionally demands username and
-// password; it records the host it was asked to reach.
-func socks5Origin(t *testing.T, user, password string) (*url.URL, *atomic.Value) {
+// password; it records the host it was asked to reach and tunnels to
+// target, wherever that is.
+func socks5Origin(t *testing.T, target, user, password string) (*url.URL, *atomic.Value) {
 	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
@@ -366,7 +432,7 @@ func socks5Origin(t *testing.T, user, password string) (*url.URL, *atomic.Value)
 				}
 				address := net.JoinHostPort(string(host), strconv.Itoa(int(binary.BigEndian.Uint16(port))))
 				reached.Store(address)
-				upstream, err := net.Dial("tcp", address)
+				upstream, err := net.Dial("tcp", target)
 				if err != nil {
 					client.Write([]byte{0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
 					return
@@ -394,17 +460,17 @@ func TestDialOriginThroughSOCKS5Proxy(t *testing.T) {
 		name, user, password string
 	}{{"without credentials", "", ""}, {"with credentials", "gitcdn", "secret"}} {
 		t.Run(test.name, func(t *testing.T) {
-			proxy, reached := socks5Origin(t, test.user, test.password)
-			conn, err := dialOrigin(context.Background(), proxy, target.String())
+			proxy, reached := socks5Origin(t, target.String(), test.user, test.password)
+			conn, err := dialOrigin(context.Background(), outbound{proxy: proxy}, remoteOrigin)
 			require.NoError(t, err)
 			roundTrip(t, conn)
-			require.Equal(t, target.String(), reached.Load(), "the proxy was not asked for the origin")
+			require.Equal(t, remoteOrigin, reached.Load(), "the proxy was not asked for the origin")
 		})
 	}
 	// A rejected password does not become a tunnel.
-	proxy, _ := socks5Origin(t, "gitcdn", "secret")
+	proxy, _ := socks5Origin(t, target.String(), "gitcdn", "secret")
 	proxy.User = url.UserPassword("gitcdn", "wrong")
-	conn, err := dialOrigin(context.Background(), proxy, target.String())
+	conn, err := dialOrigin(context.Background(), outbound{proxy: proxy}, remoteOrigin)
 	require.Error(t, err, "the proxy accepted a wrong password")
 	require.Nil(t, conn)
 }

@@ -37,9 +37,9 @@ type origin struct {
 	site    string
 	git     *nativegit.Runner
 	maxPack int64
-	// proxy is the configured outbound proxy for origin connections, nil
-	// for a direct dial.
-	proxy *url.URL
+	// outbound reaches the origin: through the configured proxy where
+	// there is one.
+	outbound outbound
 }
 type originSession struct {
 	client  *ssh.Client
@@ -60,7 +60,7 @@ func (o *origin) open(ctx context.Context, password []byte, command gitCommand, 
 			logging.Logger(ctx, o.git.Logger()).LogAttrs(ctx, slog.LevelDebug, "upstream SSH session opened", attrs...)
 		}
 	}()
-	conn, err := dialOrigin(ctx, o.proxy, o.settings.Address)
+	conn, err := dialOrigin(ctx, o.outbound, o.settings.Address)
 	if err != nil {
 		return nil, &originError{message: "origin SSH connection failed", reason: "ssh_connect", cause: err}
 	}
@@ -348,7 +348,7 @@ func (o *origin) identity() string {
 	return u.String() + ":sha1"
 }
 
-func makeOrigin(settings config.SSHUpstream, user, repo string, g *nativegit.Runner, maxPack int64, proxy *url.URL) (*origin, error) {
+func makeOrigin(settings config.SSHUpstream, user, repo string, g *nativegit.Runner, maxPack int64, out outbound) (*origin, error) {
 	if settings.User != "" {
 		user = settings.User
 	}
@@ -363,5 +363,5 @@ func makeOrigin(settings config.SSHUpstream, user, repo string, g *nativegit.Run
 	if err != nil {
 		return nil, fmt.Errorf("cannot load origin SSH known_hosts")
 	}
-	return &origin{settings: settings, user: user, repo: repo, git: g, maxPack: maxPack, proxy: proxy}, nil
+	return &origin{settings: settings, user: user, repo: repo, git: g, maxPack: maxPack, outbound: out}, nil
 }

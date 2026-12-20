@@ -340,12 +340,13 @@ upstream_ca_file: /etc/git-cdn/origin-ca.pem
 
 HTTP proxies are crossed with `CONNECT` and SOCKS5 proxies with the
 standard handshake, with or without username/password authentication. A
-loopback origin is never sent through the proxy, as with proxy variables
-from the environment, so a local test origin keeps working.
-`upstream_ca_file` is a PEM bundle that replaces the system roots when an
-HTTPS upstream presents a certificate from a private authority; it applies
-to the service's own connections and to hydration. Neither setting changes
-how clients reach the CDN.
+loopback origin is never sent through the proxy, SSH upstreams included, as
+with proxy variables from the environment, so a local test origin keeps
+working. `upstream_ca_file` is a PEM bundle that replaces the system roots
+when an HTTPS upstream, or an `https` proxy, presents a certificate from a
+private authority. It applies to the service's own connections, to SSH
+upstreams and to hydration. Neither setting changes how clients reach the
+CDN.
 
 ## Client credentials
 

@@ -21,6 +21,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -387,6 +388,39 @@ func TestStalledRequestBodyReleasesItsSlot(t *testing.T) {
 	require.NoError(t, conn.SetReadDeadline(time.Now().Add(5*time.Second)))
 	_, err = conn.Read(make([]byte, 1))
 	require.Error(t, err, "the stalled connection stayed open")
+}
+
+// An https proxy is verified against upstream_ca_file, as an HTTPS origin
+// is. The SSH frontend's dialer verifies its proxy the same way.
+func TestHTTPSProxyIsVerifiedAgainstUpstreamCA(t *testing.T) {
+	var hits atomic.Int32
+	proxy := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		io.WriteString(w, "through the proxy")
+	}))
+	proxy.StartTLS()
+	defer proxy.Close()
+	bundle := filepath.Join(t.TempDir(), "origin-ca.pem")
+	require.NoError(t, os.WriteFile(bundle, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: proxy.Certificate().Raw}), 0600))
+	// The origin is named by a host that is not loopback, so the request
+	// goes to the proxy; the proxy answers it itself.
+	const origin = "http://origin.example/repository"
+	fetch := func(ca string) (*http.Response, error) {
+		transport, err := outboundTransport(config.Config{UpstreamProxy: proxy.URL, UpstreamCAFile: ca}, 4, responseHeaderFloor)
+		require.NoError(t, err)
+		defer transport.CloseIdleConnections()
+		return (&http.Client{Transport: transport}).Get(origin)
+	}
+	_, err := fetch("")
+	require.ErrorAs(t, err, &x509.UnknownAuthorityError{}, "the system roots accepted the proxy's certificate")
+	require.Zero(t, hits.Load())
+	response, err := fetch(bundle)
+	require.NoError(t, err)
+	body, err := io.ReadAll(response.Body)
+	response.Body.Close()
+	require.NoError(t, err)
+	require.Equal(t, "through the proxy", string(body))
+	require.EqualValues(t, 1, hits.Load())
 }
 
 // Egress follows configuration only. A configured proxy and private CA
