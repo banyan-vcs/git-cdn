@@ -5,11 +5,14 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -120,6 +123,7 @@ type daemonOptions struct {
 	origin  string
 	release func() // unblocks an origin response before the cleanup stops the daemon
 	ssh     *config.SSH
+	tls     bool // the git frontend listens with TLS
 }
 
 func startDaemon(t *testing.T, options daemonOptions) *daemon {
@@ -128,6 +132,9 @@ func startDaemon(t *testing.T, options daemonOptions) *daemon {
 	admin := freePort(t)
 	c := config.Config{Mode: config.ModeSingle, Listen: "127.0.0.1:0", CacheDir: filepath.Join(t.TempDir(), "cache"), AdminListen: &admin,
 		Upstream: &config.Upstream{URL: options.origin}, SSH: options.ssh}
+	if options.tls {
+		c.TLSCert, c.TLSKey = newTLSCertificate(t)
+	}
 	path := filepath.Join(t.TempDir(), "config.yaml")
 	data, err := yaml.Marshal(c)
 	require.NoError(t, err)
@@ -258,6 +265,24 @@ func newHostKey(t *testing.T, dir string) (ssh.Signer, string) {
 	path := filepath.Join(dir, "host-key")
 	require.NoError(t, os.WriteFile(path, pem.EncodeToMemory(block), 0600))
 	return signer, path
+}
+
+// newTLSCertificate writes a self-signed certificate for the loopback
+// address and its key, and returns their paths.
+func newTLSCertificate(t *testing.T) (cert, key string) {
+	t.Helper()
+	_, private, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+	template := x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "localhost"}, NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour), IPAddresses: []net.IP{net.ParseIP("127.0.0.1")}}
+	der, err := x509.CreateCertificate(rand.Reader, &template, &template, private.Public(), private)
+	require.NoError(t, err)
+	block, err := x509.MarshalPKCS8PrivateKey(private)
+	require.NoError(t, err)
+	dir := t.TempDir()
+	cert, key = filepath.Join(dir, "cert.pem"), filepath.Join(dir, "key.pem")
+	require.NoError(t, os.WriteFile(cert, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0600))
+	require.NoError(t, os.WriteFile(key, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: block}), 0600))
+	return cert, key
 }
 
 // slowSSHOrigin is an upload-pack origin that answers each session with
@@ -515,6 +540,53 @@ func TestStartupFailureReportsOnlyTheCause(t *testing.T) {
 	// The Serve goroutine notices the closed listener after run returned.
 	time.Sleep(200 * time.Millisecond)
 	require.Empty(t, logs.atLevel(slog.LevelError), "the cleanup of a listener was reported as its own failure")
+}
+
+// net/http reports a TLS handshake that never started through the server's
+// ErrorLog. Left to its default, the line went to stderr in plain text
+// beside the structured log, and a probe in plain HTTP, or a port scan,
+// broke the stream with every connection. It is a debug record now.
+func TestTLSHandshakeFailureGoesToTheStructuredLog(t *testing.T) {
+	origin := httptest.NewServer(http.NotFoundHandler())
+	t.Cleanup(origin.Close)
+	d := startDaemon(t, daemonOptions{origin: origin.URL, tls: true})
+
+	conn, err := net.Dial("tcp", d.http)
+	require.NoError(t, err)
+	defer conn.Close()
+	_, err = conn.Write([]byte("GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n"))
+	require.NoError(t, err)
+	// The server answers 400 and closes the connection.
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(5*time.Second)))
+	_, _ = io.Copy(io.Discard, conn)
+
+	require.Eventually(t, func() bool {
+		return len(d.logs.matching("http: TLS handshake error from")) == 1
+	}, 5*time.Second, 20*time.Millisecond, "the handshake error did not reach the structured log")
+	entry := d.logs.matching("http: TLS handshake error from")[0]
+	require.Equal(t, slog.LevelDebug, entry.level)
+	require.Contains(t, entry.message, "client sent an HTTP request to an HTTPS server")
+}
+
+// A panic the server catches in a handler is a defect of this process: it
+// stays visible at the default level, where the handshake errors do not.
+func TestHTTPServerKeepsHandlerPanicsVisible(t *testing.T) {
+	logs := newLogCapture()
+	errorLog := newHTTPServer(slog.New(logs)).ErrorLog
+	require.NotNil(t, errorLog)
+	errorLog.Print("http: Accept error: too many open files; retrying in 5ms")
+	errorLog.Printf("http: panic serving 127.0.0.1:1: runtime error\n%s", "stack")
+	// HTTP/2, which a Git client speaks to the TLS listener, has its own prefix.
+	errorLog.Printf("http2: panic serving 127.0.0.1:1: runtime error\n%s", "stack")
+
+	errors := logs.atLevel(slog.LevelError)
+	require.Len(t, errors, 2)
+	for _, entry := range errors {
+		require.Contains(t, entry.message, "panic serving", "%q", entry.message)
+	}
+	// The accept error is the other record, and below the default level.
+	require.Len(t, logs.atLevel(slog.LevelDebug), 3)
+	require.Len(t, logs.atLevel(slog.LevelInfo), 2)
 }
 
 // queuedPair is a connected pair with bytes waiting at the server: the
