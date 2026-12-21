@@ -16,15 +16,14 @@ import (
 	"gitlab.com/banyan-vcs/git-cdn/internal/nativegit"
 )
 
+// complete reports whether every object reachable from roots is cached, or
+// from every ref when all is set.
 func (l *Lease) complete(ctx context.Context, roots []string, all bool) bool {
-	ctx = l.scope(ctx)
-	args := []string{"rev-list", "--objects", "--missing=error", "--quiet"}
-	if all {
-		args = append(args, "--all")
-	} else {
-		args = append(args, "--stdin")
+	if !all {
+		return l.walk(ctx, l.Dir, roots, nil) == nil
 	}
-	err := l.store.Git.Run(ctx, l.Dir, strings.NewReader(strings.Join(roots, "\n")+"\n"), io.Discard, nil, args...)
+	err := l.store.Git.Run(l.scope(ctx), l.Dir, strings.NewReader(strings.Join(roots, "\n")+"\n"), io.Discard, nil,
+		"rev-list", "--objects", "--missing=error", "--quiet", "--all")
 	return err == nil
 }
 
@@ -339,8 +338,6 @@ func (l *Lease) EnsureWith(ctx context.Context, roots []string, source HydrateSo
 	if err := l.publish(ctx, stage, roots, exists, verified); err != nil {
 		return false, err
 	}
-	// Hydrations grow the root set; the count feeds the accumulation gate
-	// that reconciles scopes whose upstream snapshot never drifts.
 	l.store.mu.Lock()
 	l.entry.hydrateSince++
 	l.store.mu.Unlock()

@@ -45,11 +45,10 @@ import (
 // An entry answers to the one snapshot its key was derived from, so once
 // the upstream moves on nothing names it again. The repository keeps the
 // entries of the two newest snapshots it has seen and drops the rest when
-// the next response is stored or its storage refs catch up; left alone
-// they held their bytes until the per-repository limit.
+// the next response is stored or its storage refs catch up.
 
 func (s *Store) packDir(scope string) string {
-	return filepath.Join(s.Root, "repos", scope, "packcache")
+	return filepath.Join(s.scopeDir(scope), "packcache")
 }
 
 func (l *Lease) packDir() string {
@@ -75,17 +74,20 @@ func snapshotTag(snapshot protocol.Snapshot) string {
 	return hex.EncodeToString(fingerprint[:8])
 }
 
-func tagged(tag string) bool {
-	if len(tag) != 16 {
+// hexFixed reports whether s is n lowercase hex digits.
+func hexFixed(s string, n int) bool {
+	if len(s) != n {
 		return false
 	}
-	for _, c := range tag {
+	for _, c := range s {
 		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
 			return false
 		}
 	}
 	return true
 }
+
+func tagged(tag string) bool { return hexFixed(tag, 16) }
 
 // stagingSuffix marks what the next start must not trust: a link whose
 // publication did not finish, and an entry published in this process whose
@@ -126,7 +128,7 @@ func packFileName(name string) (hexed string, size int64, tag string, pending bo
 // mismatch (truncation, tampering, external removal) drops the index entry
 // and the file so the next request regenerates.
 func (s *Store) LookupPack(scope string, key []byte) (*os.File, error) {
-	if s.PackCacheBytes() <= 0 || len(key) != 32 || !validKey(scope) {
+	if s.PackCacheBytes() <= 0 || len(key) != 32 || !digest(scope) {
 		return nil, nil
 	}
 	hexed := fmt.Sprintf("%x", key)
@@ -200,18 +202,24 @@ func (s *Store) LookupPack(scope string, key []byte) (*os.File, error) {
 	return file, nil
 }
 
-// forgetPack drops the index entry of size bytes and returns its bytes to
-// the budget. Only the entry the caller saw goes: a generation published
-// since replaced it and keeps its own account. Caller has released mu; the
-// map write re-acquires it.
+// dropPackLocked drops the index entry of size bytes and returns its bytes
+// to the budgets. Only the entry of the size the caller saw goes: a
+// generation published since replaced it and keeps its own account.
+// Caller holds mu.
+func (s *Store) dropPackLocked(e *entry, hexed string, size int64) {
+	if p := e.packs[hexed]; p != nil && p.size == size {
+		delete(e.packs, hexed)
+		e.size -= p.size
+		s.usedBytes -= p.size
+	}
+}
+
+// forgetPack drops the index entry of size bytes. Caller has released mu;
+// the map write re-acquires it.
 func (s *Store) forgetPack(scope, hexed string, size int64) {
 	s.mu.Lock()
-	if e := s.entries[scope]; e != nil && e.packs != nil {
-		if p := e.packs[hexed]; p != nil && p.size == size {
-			delete(e.packs, hexed)
-			e.size -= p.size
-			s.usedBytes -= p.size
-		}
+	if e := s.entries[scope]; e != nil {
+		s.dropPackLocked(e, hexed, size)
 	}
 	s.mu.Unlock()
 }
@@ -367,14 +375,13 @@ func (l *Lease) StorePack(key []byte, snapshot protocol.Snapshot, source string)
 // dropSupersededPacks removes the entries of snapshots the scope has left
 // behind: every snapshot but the two newest it has seen. A response is
 // keyed by the snapshot it was authorized under, so nothing asks for those
-// entries again, and until now they kept their bytes until the
-// per-repository limit pruned them by recency. Entries written before
-// names carried a snapshot have no tag and stand in for the previous one
-// until the next turn. spared names the key of an entry the caller just
-// wrote: its generation is paid for and the requests waiting on it are
-// about to read it, whatever snapshot it answers to. Caller holds the
-// scope's pack mutex, so no other publisher touches the directory
-// meanwhile; a reader still streaming a removed entry keeps its open file.
+// entries again. Entries written before names carried a snapshot have no
+// tag and stand in for the previous one until the next turn. spared names
+// the key of an entry the caller just wrote: its generation is paid for
+// and the requests waiting on it are about to read it, whatever snapshot
+// it answers to. Caller holds the scope's pack mutex, so no other
+// publisher touches the directory meanwhile; a reader still streaming a
+// removed entry keeps its open file.
 func (l *Lease) dropSupersededPacks(dir, spared string) {
 	l.store.mu.Lock()
 	current, previous := l.entry.snapshotCurrent, l.entry.snapshotPrevious
@@ -407,11 +414,7 @@ func (l *Lease) dropSupersededPacks(dir, spared string) {
 	}
 	l.store.mu.Lock()
 	for _, g := range gone {
-		if p := l.entry.packs[g.hexed]; p != nil && p.size == g.size {
-			delete(l.entry.packs, g.hexed)
-			l.entry.size -= p.size
-			l.store.usedBytes -= p.size
-		}
+		l.store.dropPackLocked(l.entry, g.hexed, g.size)
 	}
 	l.store.mu.Unlock()
 	l.store.Git.Logger().Info("response pack cache superseded", "cache_key", l.entry.key, "entries", len(gone), "bytes", bytes)
@@ -498,11 +501,7 @@ func (l *Lease) prunePacks(dir string, limit int64) {
 	}
 	l.store.mu.Lock()
 	for _, p := range removed {
-		if indexed := l.entry.packs[p.hexed]; indexed != nil && indexed.size == p.size {
-			delete(l.entry.packs, p.hexed)
-			l.entry.size -= p.size
-			l.store.usedBytes -= p.size
-		}
+		l.store.dropPackLocked(l.entry, p.hexed, p.size)
 	}
 	l.store.mu.Unlock()
 	l.store.Git.Logger().Info("response pack cache pruned", "cache_key", l.entry.key, "entries_evicted", evicted,

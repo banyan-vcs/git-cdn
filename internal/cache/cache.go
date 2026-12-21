@@ -71,9 +71,20 @@ type Store struct {
 	rootsRetired  uint64
 }
 
+// scopeDir is the directory of the scope key: its repository, its
+// response packs and its records.
+func (s *Store) scopeDir(key string) string {
+	return filepath.Join(s.Root, "repos", key)
+}
+
+// repoDir is the object repository of the scope key.
+func (s *Store) repoDir(key string) string {
+	return filepath.Join(s.scopeDir(key), "repo.git")
+}
+
 func Open(root string, git *nativegit.Runner, maxBytes int64, options ...RepackOptions) (*Store, error) {
 	if maxBytes <= 0 {
-		return nil, fmt.Errorf("cache byte limit must be positive")
+		return nil, errCacheLimit
 	}
 	root, err := filepath.Abs(root)
 	if err != nil || strings.ContainsAny(root, "\r\n") {
@@ -186,7 +197,7 @@ func (s *Store) Close() error {
 		}
 		s.mu.Unlock()
 		for _, item := range due {
-			s.flushAccess(filepath.Join(s.Root, "repos", item.key), item.at, true)
+			s.flushAccess(s.scopeDir(item.key), item.at, true)
 		}
 		s.closeErr = s.lock.Close()
 	})
@@ -232,7 +243,7 @@ func (s *Store) AcquireShared(ctx context.Context, key string) (*Lease, error) {
 }
 
 func (s *Store) acquire(ctx context.Context, key string, shared bool) (*Lease, error) {
-	if !validKey(key) {
+	if !digest(key) {
 		return nil, fmt.Errorf("invalid cache key")
 	}
 	s.mu.Lock()
@@ -275,7 +286,7 @@ func (s *Store) acquire(ctx context.Context, key string, shared bool) (*Lease, e
 	e.takeGate(shared)
 	e.accessed = time.Now()
 	s.mu.Unlock()
-	return &Lease{Dir: filepath.Join(s.Root, "repos", key, "repo.git"), store: s, entry: e, shared: shared}, nil
+	return &Lease{Dir: s.repoDir(key), store: s, entry: e, shared: shared}, nil
 }
 
 // unpinWaiter releases a caller that waited for the gate and gave up.
@@ -423,7 +434,7 @@ func (s *Store) acquireIdle(key string, e *entry, cancel context.CancelFunc) *Le
 			e.writer = true
 			e.cancelMaint = cancel
 			s.mu.Unlock()
-			return &Lease{Dir: filepath.Join(s.Root, "repos", key, "repo.git"), store: s, entry: e}
+			return &Lease{Dir: s.repoDir(key), store: s, entry: e}
 		}
 		s.mu.Unlock()
 		if time.Now().After(deadline) {
@@ -456,7 +467,7 @@ func (l *Lease) Release() {
 // nil when the scope is absent, in which case there is nothing to protect
 // and the caller falls back to the gated path.
 func (s *Store) Pin(key string) func() {
-	if !validKey(key) {
+	if !digest(key) {
 		return nil
 	}
 	s.mu.Lock()
@@ -476,10 +487,10 @@ func (s *Store) Pin(key string) func() {
 		flush := e.claimAccessFlushLocked(at)
 		if e.users == 0 && e.size == 0 {
 			delete(s.entries, e.key)
-			_ = os.Remove(filepath.Join(s.Root, "repos", e.key))
+			_ = os.Remove(s.scopeDir(e.key))
 		}
 		s.mu.Unlock()
-		s.flushAccess(filepath.Join(s.Root, "repos", e.key), at, flush)
+		s.flushAccess(s.scopeDir(e.key), at, flush)
 	}
 }
 
@@ -524,9 +535,9 @@ func (l *Lease) release(foreground bool) {
 	e := l.entry
 	now := time.Now()
 	// Writers rescan their scope while still holding its exclusive gate,
-	// before taking the global mutex: the walk no longer blocks every other
-	// scope's gate operations. Readers skip the rescan; nothing they do
-	// changes the scope's object packs.
+	// before taking the global mutex, so the walk does not block every
+	// other scope's gate operations. Readers skip the rescan; nothing they
+	// do changes the scope's object packs.
 	var measured scopeMeasure
 	haveSize := false
 	if !l.shared {

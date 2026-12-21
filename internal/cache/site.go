@@ -22,7 +22,7 @@ const siteFile = ".site"
 // costs the scope its site until it is served again; the bytes are still
 // counted, under the unknown site.
 func (s *Store) persistSite(key, site string) {
-	_ = atomicFile(filepath.Join(s.Root, "repos", key), siteFile, []byte(site))
+	_ = atomicFile(s.scopeDir(key), siteFile, []byte(site))
 }
 
 func (s *Store) loadSite(path string) string {

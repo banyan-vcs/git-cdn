@@ -130,7 +130,7 @@ func (s *Store) maintain() {
 			// Let queued requests preempt long maintenance; it retries later.
 			e.cancelMaint = cancel
 			s.mu.Unlock()
-			l := &Lease{Dir: filepath.Join(s.Root, "repos", key, "repo.git"), store: s, entry: e}
+			l := &Lease{Dir: s.repoDir(key), store: s, entry: e}
 			// A geometric repack goes ahead of the bitmap step when it has
 			// work: it drops the index the step would write.
 			operation := "repack"
@@ -157,8 +157,6 @@ func (s *Store) maintain() {
 				s.mu.Lock()
 				e.cancelMaint = nil
 				s.mu.Unlock()
-				// Release as maintenance: a no-op geometric repack is not
-				// requeued at once and does not refresh the scope's recency.
 				l.release(false)
 				continue
 			}
@@ -223,8 +221,6 @@ func (s *Store) maintain() {
 				}
 			}
 			s.mu.Unlock()
-			// Release must not immediately requeue failed/no-op geometric packs
-			// or refresh the scope's LRU timestamp.
 			l.release(false)
 			if operation == "repack" {
 				// The repack dropped the multi-pack index. A scope left

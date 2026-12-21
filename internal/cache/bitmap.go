@@ -67,8 +67,7 @@ func (l *Lease) WriteBitmap(ctx context.Context) (bool, error) {
 			budget += 2 * info.Size()
 		}
 	}
-	// The ceiling is read under the store lock, as a rewrite reads its
-	// budget: a reload moves it, and the scope's size is the store's figure.
+	// Read under the store lock, as a rewrite reads its budget.
 	l.store.mu.Lock()
 	budget = min(budget, l.store.maxBytes.Load()-l.entry.size)
 	l.store.mu.Unlock()

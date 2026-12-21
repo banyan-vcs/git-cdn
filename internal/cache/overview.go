@@ -1,8 +1,9 @@
 package cache
 
 import (
+	"cmp"
 	"math"
-	"sort"
+	"slices"
 	"time"
 )
 
@@ -84,11 +85,7 @@ func (s *Store) Overview(now time.Time) Overview {
 		if e.size <= 0 {
 			continue
 		}
-		one := held{bytes: e.size, idle: now.Sub(e.accessed), site: e.site}
-		for _, p := range e.packs {
-			one.packs += p.size
-		}
-		one.requests = e.recentRequests(hour)
+		one := held{bytes: e.size, idle: now.Sub(e.accessed), site: e.site, packs: e.packBytes(), requests: e.recentRequests(hour)}
 		if !e.gc.Due(now) || !e.repack.Due(now) || !e.reconcile.Due(now) {
 			o.MaintenanceBackingOff++
 		}
@@ -104,11 +101,10 @@ func (s *Store) Overview(now time.Time) Overview {
 	s.mu.Unlock()
 
 	o.Repositories = int64(len(scopes))
-	sizes := make([]int64, len(scopes))
-	var requests []int64
+	var sizes, requests []int64
 	var served int64
-	for i, one := range scopes {
-		sizes[i] = one.bytes
+	for _, one := range scopes {
+		sizes = append(sizes, one.bytes)
 		o.Largest = max(o.Largest, one.bytes)
 		for i, threshold := range IdleThresholds {
 			if one.idle < threshold {
@@ -139,7 +135,7 @@ func (s *Store) Overview(now time.Time) Overview {
 			served += one.requests
 		}
 	}
-	sort.Slice(sizes, func(i, j int) bool { return sizes[i] < sizes[j] })
+	slices.Sort(sizes)
 	o.Median, o.P90 = rank(sizes, 0.5), rank(sizes, 0.9)
 	o.Top10Share = topShare(requests, served)
 	return o
@@ -159,7 +155,7 @@ func topShare(requests []int64, served int64) float64 {
 	if served == 0 {
 		return 0
 	}
-	sort.Slice(requests, func(i, j int) bool { return requests[i] > requests[j] })
+	slices.SortFunc(requests, func(a, b int64) int { return cmp.Compare(b, a) })
 	var top int64
 	for _, count := range requests[:min(10, len(requests))] {
 		top += count
@@ -172,7 +168,7 @@ func topShare(requests []int64, served int64) float64 {
 // the site the scope belongs to — the upstream alias of a multi-site
 // deployment, or the single upstream in single-site mode.
 func (s *Store) Served(key, site string) {
-	if !validKey(key) {
+	if !digest(key) {
 		return
 	}
 	now := time.Now()

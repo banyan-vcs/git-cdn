@@ -27,10 +27,6 @@ func replaceFile(source, target string) error {
 	return os.Rename(source, target)
 }
 
-func (l *Lease) fetchBounded(ctx context.Context, stage string, env map[string]string, args ...string) error {
-	return l.runBounded(ctx, stage, func(ctx context.Context) error { return l.store.Git.Run(ctx, stage, nil, io.Discard, env, args...) })
-}
-
 func (l *Lease) runBounded(ctx context.Context, stage string, run func(context.Context) error) error {
 	ctx = l.scope(ctx)
 	// The ceiling is sampled at every check, not captured: a reload moves
