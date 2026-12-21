@@ -664,7 +664,8 @@ func (s *Store) ensureScope(key string) error {
 // swapped out by tests to simulate eviction failures.
 var evictScope = os.Rename
 
-// Caller holds mu. Only unpinned entries may be removed, including pending waiters.
+// Caller holds mu. Only unpinned entries may be removed, including pending
+// waiters; the response packs of one may go before the whole scope does.
 func (s *Store) makeRoomLocked(additional int64) error {
 	if additional < 0 || additional > s.maxBytes.Load() {
 		return ErrCapacity
@@ -686,6 +687,15 @@ func (s *Store) makeRoomLocked(additional int64) error {
 	})
 	var evictErr error
 	for _, e := range candidates {
+		// A response pack is made from objects the scope still holds and
+		// comes back with one local generation; the objects come back with
+		// a fetch from the origin. When the packs of the least recently
+		// used scope cover the shortage and it holds more than them, its
+		// coldest ones go and it stays; a scope of packs alone goes whole.
+		if short := s.usedBytes + s.reservedBytes + additional - s.maxBytes.Load(); e.packBytes() >= short && e.size > e.packBytes() {
+			s.stripPacksLocked(e, short)
+			return nil
+		}
 		path := s.scopeDir(e.key)
 		// Only the rename runs under the mutex: a repository that cannot be
 		// moved — a response still streaming on Windows holds its files —
