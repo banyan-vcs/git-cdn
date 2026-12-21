@@ -196,7 +196,7 @@
         原站响应——HIT 针对对象，不是复用的 pack</div>
     </div>
     <p style="margin-top:26px;max-width:46em;color:var(--ink-soft)">
-      这些行为由 65 个文件中的 356 个测试函数和 1 个 fuzz 入口钉死，CI
+      这些行为由 67 个文件中的 366 个测试函数和 1 个 fuzz 入口钉死，CI
       带 race 检测运行，
       用标准 Git 客户端驱动带认证的 <code>git http-backend</code>——
       <a href="https://github.com/banyan-vcs/git-cdn/blob/next/docs/testing.md">docs/testing.md</a>。</p>
@@ -259,8 +259,9 @@
         速率上限的请求先排队最多五秒，然后才是 503，因为 git 不会重试
         503。</p></div>
       <div class="card"><h3><span class="glyph">▦</span>原生 reftable</h3>
-        <p>新建缓存、补齐 staging 和请求专属视图都用 reftable（Git
-        2.45+）。已有 files 格式缓存继续可用；迁移是一行文档化的命令。</p></div>
+        <p>新建缓存和补齐 staging 用 reftable（Git 2.45+）。请求专属视图由
+        服务自己写成一份文件，不起 Git 进程。已有 files 格式缓存继续可用；
+        迁移是一行文档化的命令。</p></div>
       <div class="card"><h3><span class="glyph">⟳</span>修复，而不是重建</h3>
         <p>缺失的 blob 和 pack 由图遍历发现，按精确 OID 补齐。对象进入
         staging、校验通过后发布——普通失败绝不删除整个缓存。后台会
