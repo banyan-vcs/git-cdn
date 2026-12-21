@@ -21,7 +21,7 @@ import (
 
 type Runner struct {
 	Binary string
-	slots  chan struct{}
+	slots  *slots
 	logger *slog.Logger
 	// groups confines the Git processes to control groups; nil leaves
 	// them where the service runs.
@@ -50,7 +50,7 @@ func New(binary string, concurrency int, options ...Option) (*Runner, error) {
 	if err != nil {
 		return nil, err
 	}
-	r := &Runner{Binary: path, slots: make(chan struct{}, concurrency)}
+	r := &Runner{Binary: path, slots: newSlots(concurrency)}
 	for _, option := range options {
 		option(r)
 	}
@@ -132,13 +132,12 @@ func (r *Runner) Run(ctx context.Context, dir string, stdin io.Reader, stdout io
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	select {
-	case r.slots <- struct{}{}:
-		queueTime = time.Since(started)
-		defer func() { <-r.slots }()
-	case <-ctx.Done():
-		return ctx.Err()
+	release, err := r.slots.acquire(ctx, bulkCommand(args))
+	if err != nil {
+		return err
 	}
+	queueTime = time.Since(started)
+	defer release()
 	childCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	cmd := exec.CommandContext(childCtx, r.Binary, args...)

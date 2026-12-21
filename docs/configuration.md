@@ -89,7 +89,7 @@ site prefix in multi-site mode.
 | `max_request_bytes` | 8 MiB | Compressed and decompressed v2 upload-pack POST limit |
 | `max_refs_bytes` | 16 MiB | Internal ls-refs response limit; a larger advertisement sends the fetch upstream |
 | `max_response_bytes` | 1 GiB | Local response spool limit; a larger response passes through and is not attempted again until its backoff passes |
-| `max_concurrent_git` | 4 | Native Git process concurrency |
+| `max_concurrent_git` | 4 | Native Git process concurrency; a hydration fetch, an index-pack and the rewrites of maintenance take all but one slot, so the commands a request waits on do not queue behind a full set of them |
 | `max_concurrent_requests` | 64 | Active Git requests, held through parsing, passthrough and response transfer |
 | `max_requests_per_second` | 256 | Instance-wide rate, with an initial burst of the same size; requests over it queue for up to five seconds, four bursts at most |
 | `max_temp_response_bytes` | 4 GiB | Total bytes in unfinished local responses, released after file deletion |
