@@ -210,7 +210,7 @@ type responseFile struct {
 
 func (f *responseFile) Name() string {
 	if f.stream != nil {
-		return f.stream.f.path
+		return f.stream.f.file.Name()
 	}
 	return f.file.Name()
 }
