@@ -44,9 +44,9 @@ Docker build args `GO_IMAGE` and `RUNTIME_IMAGE` select alternative base images.
 
 ## Optional SSH
 
-Configure a real password/token-capable origin in [docker/config.ssh.yaml](../docker/config.ssh.yaml). Ordinary key-only SSH services need a separate signing/delegation design; see [SSH requirements](ssh.md). Put verified origin keys in `docker/known_hosts`, or select another file through `GIT_CDN_KNOWN_HOSTS`. These public keys must be readable by the container user; `chmod 644 docker/known_hosts` is appropriate. A missing bind source is rejected rather than created as a directory.
+Configure a real password/token-capable origin in [docker/config.ssh.yaml](../docker/config.ssh.yaml); [ssh.md](ssh.md) has what the origin must support. Put verified origin keys in `docker/known_hosts`, or select another file through `GIT_CDN_KNOWN_HOSTS`. These public keys must be readable by the container user; `chmod 644 docker/known_hosts` is appropriate. A missing bind source is rejected rather than created as a directory.
 
-The supplied SSH override uses `host_key_policy: strict` and a read-only origin trust file. For `accept-new`, use a local copy of the SSH override that removes the `/etc/git-cdn/known_hosts` bind mount, and select a custom SSH YAML with `host_key_policy: accept-new` and `known_hosts: /var/lib/git-cdn/known_hosts`. The existing state volume provides the writable persistent directory. The service records the first observed origin key and rejects subsequent changes; see [first-use trust](ssh.md#automatic-first-use-host-key-enrollment).
+The supplied SSH override uses `host_key_policy: strict` and a read-only origin trust file. For `accept-new`, use a local copy of the SSH override that removes the `/etc/git-cdn/known_hosts` bind mount, and select a custom SSH YAML with `host_key_policy: accept-new` and `known_hosts: /var/lib/git-cdn/known_hosts`; see [first-use trust](ssh.md#automatic-first-use-host-key-enrollment).
 
 ```sh
 docker compose -f docker-compose.yml -f docker-compose.ssh.yml up -d --build --wait
@@ -71,7 +71,6 @@ The override trades part of the hardening for the isolation:
 ```sh
 cp docker/config.yaml docker/config.local.yaml  # set git_cgroup_count in the copy
 GIT_CDN_CONFIG=./docker/config.local.yaml docker compose -f docker-compose.yml -f docker-compose.cgroup.yml up -d --build --wait
-docker compose exec -T git-cdn git-cdn status
 ```
 
 [docker-compose.cgroup.yml](../docker-compose.cgroup.yml) starts the container privileged and as root, and keeps three of the capabilities the base file drops: `SETUID` and `SETGID` to become the service's user, `CHOWN` to make the service's control group that user's own. The entry point spends root on one step. It moves the init process into a group of its own, hands the cpu and memory controllers down from the container's root group, makes the service's group the service user's own, and runs itself again as UID 10001. The service then starts as it does in the default stack, without a capability, and builds its Git groups below its own. `git-cdn status` names them in its `git` line.
@@ -84,7 +83,7 @@ A privileged container is a weaker boundary than the default one: it reaches the
 
 ## State and operations
 
-`git-cdn-data` mounts `/var/lib/git-cdn`: `caches/` holds repository objects and temporary staging, and the persistent SSH host key lives beside it. Restart, rebuild and ordinary Compose down preserve this volume. YAML controls LRU admission, geometric repack and 14-day GC retention; temporary staging needs additional space beyond the persistent budget.
+`git-cdn-data` mounts `/var/lib/git-cdn`: `caches/` holds repository objects and temporary staging, and the persistent SSH host key lives beside it. Restart, rebuild and ordinary Compose down preserve this volume; staging needs space on it beyond `max_cache_bytes`.
 
 ```sh
 docker compose ps

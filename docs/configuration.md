@@ -116,13 +116,12 @@ site prefix in multi-site mode.
 max_cache_bytes: 21474836480 # 20 GiB
 ```
 
-The cache budget is a persistent-cache admission limit, not a filesystem
-quota: it counts regular-file lengths under managed `repos/` scopes
-(including Git metadata) and excludes directory/block overhead, the process
-lock and `tmp/`. Concurrent staging and response files need additional
-disk space. Run one service process per cache directory, and do not prune
-or delete objects while it runs. Cache eviction, maintenance and retention
-details: [cache-policy.md](cache-policy.md).
+The budget counts regular-file lengths under managed `repos/` scopes and
+excludes directory overhead, the process lock and `tmp/`; staging and
+response files need disk space beyond it. Run one service process per
+cache directory, and do not prune or delete objects while it runs.
+[Cache policy](cache-policy.md#persistent-capacity) has admission and
+eviction.
 
 ## Authorization probes
 
@@ -143,37 +142,24 @@ headers (in memory only, never persisted). This is an explicit tradeoff:
 authorization degrades from live to near-live, and a revoked credential
 stays readable for at most the configured lifetime — 30–60s keeps origin
 probe rates at roughly one per repository and credential per interval.
-Only successful probes are reused; denials always re-probe, and a probe
-that has not yet completed still merges concurrent waiters. When enabled,
+Only successful probes are reused; denials always re-probe. When enabled,
 `X-GitCDN-Auth-Cache: HIT|LIVE` on local responses reports the outcome.
 Entries expire on a timer once per lifetime — without waiting to be looked
 up again — and are bounded by count (8192) and by the total number of refs
 they hold (about one million), since each entry keeps a whole ref snapshot.
-The default `0s` keeps authorization fully live. For fleet-scale probe
-convergence across CDN nodes, see the edge/shield design discussion in the
-project's scaling notes.
 
 ## Request limits
 
-Each v2 command is classified for at most 65536 pkt-lines without
-materializing a packet array. A longer command is forwarded upstream
-unparsed instead of being rejected: a default `git clone` sends one want per
-advertised ref, and repositories with more refs than that still clone, only
-without the cache. There is no smaller cap on wants, haves or tags — within
-the packet budget a fetch for every branch and tag of a large repository is
-served locally, and haves or tags that the cache cannot place inside the
-authorized history are dropped from the request rather than sent upstream.
-Gzip v2 requests are decoded for inspection and forwarded with their
-original compressed body; other encodings forward as-is. Canonical
-redirects within the trusted upstream base path are rewritten to the CDN.
-Git requests over the concurrency or rate limits queue for up to five
-seconds — Git does not retry a 503, so a burst that lasts a few seconds
-would otherwise fail clones and CI jobs — and return 503 with
-`Retry-After: 1` when capacity has not freed up by then. The queue holds
-four bursts of waiting requests; requests beyond it are rejected at once.
-Health and metrics requests do not consume Git request slots. A client that stops sending its request body is disconnected after
-`write_idle_timeout`; there is no absolute limit on how long an upload may
-take while it keeps making progress.
+Each v2 command is classified under a packet budget, and a command past it
+is forwarded upstream unparsed; [Admission and
+parsing](http-security.md#admission-and-parsing) has the budget and the
+queue behind `max_concurrent_requests` and `max_requests_per_second`. Gzip
+v2 requests are decoded for inspection and forwarded with their original
+compressed body; other encodings forward as-is. Canonical redirects within
+the trusted upstream base path are rewritten to the CDN. Haves or tags that
+the cache cannot place inside the authorized history are dropped from the
+request rather than sent upstream; [Design](design.md#authorization-boundary)
+has the rule.
 
 ## Response pack cache
 
@@ -184,19 +170,19 @@ bytes and the live ref snapshot: a new tip, a new tag or different
 capabilities produce a different key and a fresh generation. The `agent`
 line is left out of the key, because the client's Git version does not
 change the response; clients on different versions or operating systems
-share one entry, and a fleet-wide Git upgrade no longer empties the cache.
+share one entry, and a fleet-wide upgrade leaves the entries valid.
 Requests with client haves never enter the cache. Reuse skips hydration,
 ref views and upload-pack entirely; the live upstream authorization probe
 still runs for every request, and hits are served without taking the
 repository lock, so concurrent warm clones of one repository stream in
 parallel. Entries are self-contained files under the repository scope
-(`repos/<hash>/packcache/`): they count toward the persistent cache budget
-as soon as they are stored, survive restarts, and disappear with
-whole-scope LRU eviction. Within a scope, `max_pack_cache_bytes` (1 GiB by
-default, per repository) evicts the least recently served entries first —
-in memory, so a long-lived hot entry outlives a freshly generated cold
-one; after a restart the publish order stands in until entries are served
-again. Responses larger than the budget are never retained.
+(`repos/<identity>/packcache/`): they count toward the persistent cache
+budget as soon as they are stored, survive restarts, and disappear with
+whole-scope LRU eviction. Within a scope, `max_pack_cache_bytes` evicts
+the least recently served entries first — in memory, so a long-lived hot
+entry outlives a freshly generated cold one; after a restart the publish
+order stands in until entries are served again. Responses larger than the
+budget are never retained.
 `X-GitCDN-Pack-Cache: HIT|MISS` on local responses reports the outcome, and
 `gitcdn_pack_cache_hits_total` / `gitcdn_pack_cache_stores_total` are
 exported on `/metrics`.
@@ -288,41 +274,31 @@ reports a change to any of them as restart-required.
 
 ### Reading the state
 
-`git-cdn status` names the parent group, the number of groups, the limits
-and how processes reach their group. `/status` on the operations endpoint
-carries the same in its `cgroup` object, together with the number of
-memory kills, and the service logs `Git cgroups ready` when it starts.
-The kernel's accounting is in the groups' files below the parent:
-`cpu.stat` of a group says how long its quota throttled it, and
+`git-cdn status` describes them in its `git` line ([Command
+line](cli.md)), `/status` carries the same in its `cgroup` object together
+with the number of memory kills, and the service logs `Git cgroups ready`
+when it starts. The kernel's accounting is in the groups' files below the
+parent: `cpu.stat` of a group says how long its quota throttled it, and
 `memory.events` how often it reached its limit.
 
 ## Transport and TLS
 
-The listener defaults to `127.0.0.1:8080`. Run behind a TLS reverse proxy
-for the CDN domain, or configure both `tls_cert` and `tls_key` to serve
-HTTPS directly. A front proxy must forward `Git-Protocol` and the configured
-authentication headers, and allow Git request and response bodies.
-
-Non-loopback HTTP listeners require TLS or `trusted_proxy_cidrs`; a
-trusted proxy must overwrite `X-Forwarded-Proto: https`, and untrusted
-peers cannot bypass the check by supplying this header. Non-loopback
-upstreams require HTTPS. Use `allow_insecure_http: true` only on a
-controlled internal network. Full transport requirements and migration
-notes: [http-security.md](http-security.md).
+Run behind a TLS reverse proxy for the CDN domain, or configure both
+`tls_cert` and `tls_key` to serve HTTPS directly. A front proxy must
+forward `Git-Protocol` and the configured authentication headers.
+Listeners and upstreams off loopback need TLS or a trusted proxy;
+[Transport configuration](http-security.md#transport-configuration) has
+the rules and the proxy settings.
 
 ## Operations endpoint
 
 `admin_listen` serves the local operations API — status, cache scopes,
 drain control and configuration reload — used by the `git-cdn` operation
-subcommands. It defaults to `127.0.0.1:8081`, an explicit empty string
-disables it, and any other value must be a loopback host:port: the
-endpoint carries no authentication yet, so the configuration refuses to
-expose it off-loopback. Remote operations go through an SSH tunnel or a
-login on the node itself. A request still has to come with a loopback
-`Host`, without an `Origin` header, and — for anything but GET and HEAD
-— with an `X-GitCDN-Admin` header, which keeps a web page from reaching
-it; [cli.md](cli.md) lists the paths, the rules and the reloadable
-setting subset.
+subcommands. An explicit empty string disables it; any other value must be
+a loopback host:port, which the configuration enforces because the
+endpoint carries no authentication. Remote operations go through an SSH
+tunnel or a login on the node itself; [cli.md](cli.md) lists the paths,
+the request rules and the reloadable setting subset.
 
 ## Outbound proxy and private CA
 
@@ -357,15 +333,13 @@ supporting the upstream's Basic/PAT or Bearer authentication; add Cookie or
 other required headers explicitly to `auth_headers`.
 
 With two or more upstreams, distinct `credential_host` values are required
-by default. A credential-bearing request with the wrong Host returns 421
-before contacting the origin. A shared domain requires explicit
-`allow_shared_credential_host: true`, `credential.useHttpPath`, and
-path-scoped credentials.
+by default; [Multi-upstream
+credentials](http-security.md#multi-upstream-credentials) has the rules
+for a shared domain.
 
-Proxy identity headers such as `X-Forwarded-*` and `X-Remote-User` cannot
-be configured as client credentials. The proxy does not persist plaintext
-credentials or exchange CDN tokens for upstream identities; credentials
-remain in request memory and child-process environments.
+The proxy does not persist plaintext credentials or exchange CDN tokens
+for upstream identities; credentials remain in request memory and
+child-process environments.
 
 ## Health and metrics
 
@@ -397,11 +371,8 @@ names a repository.
 | `gitcdn_auth_probe_cache_hits_total`, `gitcdn_auth_probes_merged_total` | Authorization probes answered from the lifetime cache, and probes that joined one already in flight |
 | `gitcdn_git_memory_kills_total` | Git processes the kernel killed for the memory limit of their control group; stays at zero without control groups |
 
-Logs omit authentication headers and upstream Git stderr.
-
-The repositories are described in aggregate, so that no sample names one.
-`gitcdn_repositories` counts the scopes that hold cache bytes, and these are
-what the other figures describe:
+The repositories are described in aggregate: `gitcdn_repositories` counts
+the scopes that hold cache bytes, and the other figures describe those:
 
 - `gitcdn_repository_idle_bucket` and `gitcdn_repository_idle_bucket_bytes`
   count, per `min_idle_seconds`, the repositories last served at least that
@@ -412,9 +383,8 @@ what the other figures describe:
   (nearest-rank `0.5` and `0.9`) summarize the sizes.
 - `gitcdn_active_repositories{window}` counts the repositories served within
   the window, and `gitcdn_request_top10_share` is the share of the last
-  day's requests that went to the ten most requested ones. It is a ratio
-  between 0 and 1, the only sample that is not an integer. The day is counted
-  in memory, so right after a restart it holds the requests since.
+  day's requests that went to the ten most requested ones. The day is
+  counted in memory, so right after a restart it holds the requests since.
 - `gitcdn_site_repositories`, `gitcdn_site_bytes` and
   `gitcdn_site_requests_total` split the repositories by site: the upstream
   alias of a multi-site configuration, `default` in single-site mode, and
@@ -425,8 +395,7 @@ what the other figures describe:
   `gitcdn_maintenance_backoff_repositories` count the repositories whose
   last hydration, GC, repack or reconciliation failed and whose retry is
   still waiting.
-- `gitcdn_pack_cache_bytes` is held by response-pack entries,
-  `gitcdn_disk_free_bytes` is the free space on the cache volume,
+- `gitcdn_disk_free_bytes` is the free space on the cache volume,
   `gitcdn_disk_floor_bytes` is the `min_free_disk_bytes` floor it is held
   against, and `gitcdn_process_start_time_seconds` is when the process
   started.
