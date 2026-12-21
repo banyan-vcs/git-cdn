@@ -341,6 +341,7 @@ func (l *Lease) EnsureWith(ctx context.Context, roots []string, source HydrateSo
 	}
 	l.store.mu.Lock()
 	l.entry.hydrateSince++
+	l.entry.writes++
 	l.store.mu.Unlock()
 	l.store.hydrationRecovered(l.entry.key)
 	return false, nil

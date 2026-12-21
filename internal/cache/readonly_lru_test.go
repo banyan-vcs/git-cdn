@@ -44,7 +44,7 @@ func TestMaintenanceReleasePreservesAccessTime(t *testing.T) {
 	entry.writer = true
 	store.mu.Unlock()
 
-	maint := &Lease{Dir: filepath.Join(store.Root, "repos", scope, "repo.git"), store: store, entry: entry}
+	maint := &Lease{Dir: filepath.Join(store.Root, "repos", scope, "repo.git"), store: store, entry: entry, gated: true}
 	maint.release(false)
 
 	store.mu.Lock()

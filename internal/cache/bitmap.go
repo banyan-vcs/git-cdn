@@ -36,7 +36,8 @@ const bitmapMaxPacks = 2
 // pack. A geometric repack drops them, because it may remove packs the index
 // names, and the maintenance queue runs this step again.
 //
-// Caller holds the scope's exclusive gate.
+// Caller holds the scope's exclusive gate, which the step lets go of while
+// Git works in the staging copy and takes back to install.
 func (l *Lease) WriteBitmap(ctx context.Context) (bool, error) {
 	ctx = l.scope(ctx)
 	if err := ctx.Err(); err != nil {
@@ -88,6 +89,10 @@ func (l *Lease) WriteBitmap(ctx context.Context) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	l.reopen()
+	if hold := stageHold; hold != nil {
+		hold()
+	}
 	staged := filepath.Join(stage, "objects", "pack")
 	err = watchGrowth(ctx, l.store.floorReached, func() int64 { return budget }, func() (int64, error) { return addedBytes(staged, shared) }, func(ctx context.Context) error {
 		return l.store.Git.Run(ctx, stage, nil, io.Discard, nil, "multi-pack-index", "write", "--bitmap")
@@ -125,6 +130,12 @@ func (l *Lease) WriteBitmap(ctx context.Context) (bool, error) {
 	}
 	if size > budget {
 		return false, ErrCapacity
+	}
+	if err := l.regate(ctx); err != nil {
+		return false, err
+	}
+	if hold := installHold; hold != nil {
+		hold()
 	}
 	// An index without a bitmap, or one of another checksum, goes first.
 	for _, file := range files {

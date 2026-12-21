@@ -36,6 +36,14 @@ func packCount(dir string) int {
 
 func populatedLease(t *testing.T, threshold int, formats ...string) (*Store, *Lease, []string) {
 	t.Helper()
+	s, l, _, roots := hydratedScope(t, threshold, formats...)
+	return s, l, roots
+}
+
+// hydratedScope is populatedLease with the work repository the roots were
+// committed in, for tests that commit there again.
+func hydratedScope(t *testing.T, threshold int, formats ...string) (*Store, *Lease, string, []string) {
+	t.Helper()
 	g, err := nativegit.New("git", 4)
 	require.NoError(t, err)
 	s, err := Open(t.TempDir(), g, 64<<20, RepackOptions{PackThreshold: threshold, Timeout: 30 * time.Second})
@@ -61,7 +69,7 @@ func populatedLease(t *testing.T, threshold int, formats ...string) (*Store, *Le
 		roots = append(roots, root)
 	}
 	require.GreaterOrEqual(t, packCount(l.Dir), 2)
-	return s, l, roots
+	return s, l, work, roots
 }
 
 func TestGeometricRepackPreservesEveryCachedRoot(t *testing.T) {

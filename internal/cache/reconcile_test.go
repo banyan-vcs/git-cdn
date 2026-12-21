@@ -233,6 +233,39 @@ func TestReconcilePreemptionDoesNotBackoffSnapshotDrift(t *testing.T) {
 	require.NotContains(t, setup.cacheRefs(t), retainedPrefix+setup.second)
 }
 
+// A request that queues behind a reconciliation once it is about to write
+// its refs waits for the transaction instead of cancelling it: the walks
+// are done and the transaction takes milliseconds.
+func TestReconcileTransactionIsNotPreempted(t *testing.T) {
+	setup := reconcileFixture(t)
+	entered, release := make(chan struct{}), make(chan struct{})
+	var holdOnce, releaseOnce sync.Once
+	reconcileCommitHold = func() {
+		holdOnce.Do(func() {
+			close(entered)
+			<-release
+		})
+	}
+	t.Cleanup(func() {
+		releaseOnce.Do(func() { close(release) })
+		require.NoError(t, setup.store.Close())
+		reconcileCommitHold = nil
+	})
+	setup.store.Reconcile(setup.key, setup.snapshotFor(setup.first))
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("reconciliation never reached its transaction")
+	}
+	acquired := queued(setup.store, setup.key, false)
+	require.Never(t, leaseArrived(acquired), 200*time.Millisecond, 10*time.Millisecond, "a request went through the ref transaction")
+	releaseOnce.Do(func() { close(release) })
+	lease := awaitLease(t, acquired)
+	lease.Release()
+	require.Contains(t, setup.cacheRefs(t), "refs/cache/upstream/heads/main", "the transaction did not land")
+	require.EqualValues(t, 1, setup.store.Stats().Reconciles)
+}
+
 // Triggers that arrive while a run waits only replace the snapshot it will
 // apply. A fleet of warm hits can then arm the reconciliation with every
 // request without a run, and a reconciliation, per request.
