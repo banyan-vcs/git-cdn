@@ -25,7 +25,8 @@ import (
 // (new tags change include-tag output even for identical want sets), and
 // want OIDs are validated against the live snapshot before prepare runs.
 // Entries share the repository scope, so they count toward the persistent
-// cache budget and disappear with whole-scope LRU eviction.
+// cache budget and disappear with whole-scope LRU eviction — or before it:
+// a scope whose packs cover a shortage of the budget keeps its objects.
 //
 // The index is the only authority for how many bytes the entries occupy:
 // directory rescans leave files under packcache/ out of the scope size and
@@ -506,6 +507,47 @@ func (l *Lease) prunePacks(dir string, limit int64) {
 	l.store.mu.Unlock()
 	l.store.Git.Logger().Info("response pack cache pruned", "cache_key", l.entry.key, "entries_evicted", evicted,
 		"evicted_bytes", evictedBytes, "remaining_bytes", total, "max_pack_cache_bytes", limit)
+}
+
+// stripPacksLocked drops the least recently served response packs of an
+// idle scope until short bytes are free. Caller holds mu and has found the
+// scope idle: no publisher holds its pack mutex then, and a flush still
+// running for one of the entries finds it gone and leaves it alone. Both
+// names of an entry go, the staging one first, so a flush renaming it in
+// between leaves nothing behind. The removals run under the mutex, as an
+// eviction's rename does: a scope holds a handful of packs, and this only
+// runs when the budget is short.
+func (s *Store) stripPacksLocked(e *entry, short int64) {
+	type stored struct {
+		hexed string
+		pack  *packEntry
+	}
+	packs := make([]stored, 0, len(e.packs))
+	for hexed, p := range e.packs {
+		packs = append(packs, stored{hexed, p})
+	}
+	sort.Slice(packs, func(i, j int) bool {
+		if packs[i].pack.accessed.Equal(packs[j].pack.accessed) {
+			return packs[i].hexed < packs[j].hexed
+		}
+		return packs[i].pack.accessed.Before(packs[j].pack.accessed)
+	})
+	dir := s.packDir(e.key)
+	var evicted int
+	var bytes int64
+	for _, p := range packs {
+		if short <= 0 {
+			break
+		}
+		published := filepath.Join(dir, packName(p.hexed, p.pack.size, p.pack.tag))
+		_ = os.Remove(published + stagingSuffix)
+		_ = os.Remove(published)
+		s.dropPackLocked(e, p.hexed, p.pack.size)
+		evicted++
+		bytes += p.pack.size
+		short -= p.pack.size
+	}
+	s.Git.Logger().Info("response pack cache evicted", "cache_key", e.key, "entries_evicted", evicted, "evicted_bytes", bytes)
 }
 
 func linkOrCopy(source, target string) error {
