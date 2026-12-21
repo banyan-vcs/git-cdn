@@ -4,35 +4,134 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"gitlab.com/banyan-vcs/git-cdn/internal/nativegit"
 	"gitlab.com/banyan-vcs/git-cdn/internal/protocol"
 )
 
-func TestNewCachesAndViewsUseReftable(t *testing.T) {
-	s, l, roots := populatedLease(t, 32)
+func TestNewCachesUseReftable(t *testing.T) {
+	s, l, _ := populatedLease(t, 32)
 	defer l.Release()
 	require.Equal(t, "reftable", maintenanceGit(t, s.Git, l.Dir, "config", "--get", "extensions.refStorage"))
-	root := roots[len(roots)-1]
-	for _, target := range []string{"", "refs/heads/main"} {
-		snapshot := protocol.Snapshot{Refs: []protocol.Ref{{Name: "HEAD", OID: root, Symref: target}, {Name: "refs/heads/main", OID: root}}}
-		view, err := l.View(context.Background(), snapshot, []string{root})
-		require.NoError(t, err)
-		require.Equal(t, "reftable", maintenanceGit(t, s.Git, view, "config", "--get", "extensions.refStorage"))
-		head, err := s.Git.Head(context.Background(), view)
-		require.NoError(t, err)
-		if target == "" {
-			require.Equal(t, root+"\n", head)
-		} else {
-			require.Equal(t, "ref: "+target+"\n", head)
+}
+
+// gitView builds a ref view the way Git builds a repository: reftable, and
+// ref by ref through update-ref.
+func gitView(t *testing.T, g *nativegit.Runner, dir, objects string, snapshot protocol.Snapshot, roots []string) {
+	t.Helper()
+	ctx := context.Background()
+	require.NoError(t, g.InitBare(ctx, dir))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "objects", "info", "alternates"), []byte(objects+"\n"), 0600))
+	var updates strings.Builder
+	for _, ref := range snapshot.Refs {
+		switch {
+		case ref.Name == "HEAD" && ref.Symref != "":
+			require.NoError(t, g.SetHead(ctx, dir, "ref: "+ref.Symref+"\n"))
+		case slices.Contains(roots, ref.OID) && ref.Name == "HEAD":
+			require.NoError(t, g.SetHead(ctx, dir, ref.OID+"\n"))
+		case slices.Contains(roots, ref.OID):
+			fmt.Fprintf(&updates, "update %s %s\n", ref.Name, ref.OID)
 		}
-		require.Equal(t, root, maintenanceGit(t, s.Git, view, "rev-parse", "HEAD"))
-		require.NoError(t, os.RemoveAll(view))
 	}
+	if updates.Len() > 0 {
+		require.NoError(t, g.Run(ctx, dir, strings.NewReader(updates.String()), io.Discard, nil, "update-ref", "--stdin"))
+	}
+}
+
+// viewListing is what a client sees of a view: every ref with its peeled
+// object, HEAD, and the advertisement upload-pack gives over it.
+func viewListing(t *testing.T, g *nativegit.Runner, dir string) string {
+	t.Helper()
+	head, err := g.Head(context.Background(), dir)
+	require.NoError(t, err)
+	return strings.Join([]string{
+		maintenanceGit(t, g, dir, "for-each-ref", "--format=%(refname) %(objectname) %(objecttype) %(*objectname) %(*objecttype)"),
+		head,
+		maintenanceGit(t, g, dir, "ls-remote", "--symref", dir),
+	}, "\n")
+}
+
+// The service writes a view itself. What Git then advertises from it has to
+// match what Git writes for the same refs: a HEAD that is a symref or
+// detached or absent, an annotated tag the snapshot carries without a peeled
+// value, and a ref the roots do not authorize, which stays out.
+func TestViewListsWhatGitBuilds(t *testing.T) {
+	s, l, roots := populatedLease(t, 32)
+	defer l.Release()
+	root := roots[len(roots)-1]
+	// A tag object in the scope, under no ref: only the view names it.
+	object := "object " + root + "\ntype commit\ntag v1\ntagger Git CDN <git-cdn@example.invalid> 1700000000 +0000\n\nannotated\n"
+	output, err := s.Git.Output(context.Background(), l.Dir, object, "hash-object", "-w", "-t", "tag", "--stdin")
+	require.NoError(t, err)
+	tag := strings.TrimSpace(string(output))
+	authorized := []string{root, tag}
+	refs := []protocol.Ref{
+		{Name: "refs/heads/main", OID: root},
+		{Name: "refs/heads/other", OID: roots[0]},
+		{Name: "refs/tags/v1", OID: tag},
+	}
+	for _, head := range []protocol.Ref{
+		{Name: "HEAD", OID: root, Symref: "refs/heads/main"},
+		{Name: "HEAD", OID: root},
+		{Name: "HEAD", OID: roots[0]},
+		{},
+	} {
+		snapshot := protocol.Snapshot{Refs: append([]protocol.Ref{head}, refs...)}
+		if head == (protocol.Ref{}) {
+			snapshot.Refs = refs
+		}
+		view, err := l.View(context.Background(), snapshot, authorized)
+		require.NoError(t, err)
+		t.Cleanup(func() { os.RemoveAll(view) })
+		built := t.TempDir()
+		objects := filepath.Join(l.Dir, "objects")
+		gitView(t, s.Git, built, objects, snapshot, authorized)
+		require.Equal(t, viewListing(t, s.Git, built), viewListing(t, s.Git, view), "HEAD %+v", head)
+	}
+}
+
+func TestViewIsWrittenWithoutGit(t *testing.T) {
+	var output cacheLogBuffer
+	g, err := nativegit.New("git", 1, nativegit.WithLogger(slog.New(slog.NewJSONHandler(&output, &slog.HandlerOptions{Level: slog.LevelDebug}))))
+	require.NoError(t, err)
+	s, err := Open(t.TempDir(), g, 1<<20)
+	require.NoError(t, err)
+	defer s.Close()
+	l := testLease(t, s, "scope")
+	defer l.Release()
+	output.Lock()
+	output.Reset()
+	output.Unlock()
+	root, outside := strings.Repeat("a", 40), strings.Repeat("b", 40)
+	view, err := l.View(context.Background(), protocol.Snapshot{Refs: []protocol.Ref{
+		{Name: "HEAD", OID: root, Symref: "refs/heads/main"},
+		{Name: "refs/heads/z", OID: root},
+		{Name: "refs/heads/out", OID: outside},
+		{Name: "refs/heads/a", OID: root},
+	}}, []string{root})
+	require.NoError(t, err)
+	defer os.RemoveAll(view)
+	for _, event := range output.events(t) {
+		require.NotEqual(t, "native Git command completed", event["msg"], "building the view ran Git")
+	}
+	packed, err := os.ReadFile(filepath.Join(view, "packed-refs"))
+	require.NoError(t, err)
+	require.Equal(t, "# pack-refs with: sorted \n"+root+" refs/heads/a\n"+root+" refs/heads/z\n", string(packed))
+	head, err := os.ReadFile(filepath.Join(view, "HEAD"))
+	require.NoError(t, err)
+	require.Equal(t, "ref: refs/heads/main\n", string(head))
+	alternates, err := os.ReadFile(filepath.Join(view, "objects", "info", "alternates"))
+	require.NoError(t, err)
+	require.Equal(t, filepath.Join(l.Dir, "objects")+"\n", string(alternates))
+	_, err = os.Stat(filepath.Join(view, "reftable"))
+	require.ErrorIs(t, err, os.ErrNotExist)
 }
 
 func TestExistingFilesCacheKeepsObjectsAndRefBackend(t *testing.T) {
