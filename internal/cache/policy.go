@@ -87,6 +87,11 @@ type entry struct {
 	// apply it: a trigger arriving meanwhile only replaces the snapshot.
 	reconcileWant    protocol.Snapshot
 	reconcileWaiting bool
+	// writes counts the hydrations and ref transactions that changed the
+	// scope since the store opened. A collection leaves out what was
+	// unreachable from the refs it staged, so it installs only while the
+	// count is still the one it staged under.
+	writes uint64
 	// site is the upstream alias the scope was last served for, recorded
 	// in .site so that a restart keeps the per-site split.
 	site string
@@ -792,7 +797,8 @@ func (s *Store) scheduleTrashClean() {
 
 func (r *reservation) release() {
 	s, e := r.lease.store, r.lease.entry
-	// The caller still holds its exclusive gate, so the scope is measured
+	// The caller still holds its exclusive gate, or is a staged maintenance
+	// step that changed nothing in the scope, so the scope is measured
 	// before the store mutex is taken, like a writer's release.
 	measured, err := measureScope(filepath.Dir(r.lease.Dir))
 	s.mu.Lock()

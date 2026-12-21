@@ -193,6 +193,22 @@ func (l *Lease) SyncRefs(ctx context.Context, snapshot protocol.Snapshot) (err e
 		l.retireSupersededPacks()
 		return nil
 	}
+	// The walks above are preemptible: a request that queues behind them
+	// cancels them and the trigger stays due. The transaction is not. From
+	// here such a request waits the milliseconds it takes instead of
+	// having the walks done again. The hook is cleared under the store
+	// lock, where a waiting request would have called it, and a
+	// cancellation that already happened is seen the same way.
+	l.store.mu.Lock()
+	l.entry.cancelMaint = nil
+	err = ctx.Err()
+	l.store.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	if hold := reconcileCommitHold; hold != nil {
+		hold()
+	}
 	if updates.Len() > 0 || oldHead != head {
 		recordBytes := updates.Len()
 		if oldHead != head {
@@ -231,6 +247,9 @@ func (l *Lease) SyncRefs(ctx context.Context, snapshot protocol.Snapshot) (err e
 	}
 	l.entry.refsObservedAt = snapshot.ObservedAt
 	l.recordReconcile(snapshot, retired)
+	l.store.mu.Lock()
+	l.entry.writes++
+	l.store.mu.Unlock()
 	l.retireSupersededPacks()
 	changed = true
 	return nil

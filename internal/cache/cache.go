@@ -234,6 +234,10 @@ type Lease struct {
 	// shared marks a reader lease: it excludes concurrent writers but not
 	// other readers, and it never mutates repository state.
 	shared bool
+	// gated says the lease holds its gate now. A staged maintenance step
+	// lets go of the exclusive gate while Git works in its staging copy and
+	// takes it back to install; one that fails before that releases ungated.
+	gated bool
 }
 
 // Acquire takes the exclusive repository lease for key. Hydration, ref
@@ -292,7 +296,7 @@ func (s *Store) acquire(ctx context.Context, key string, shared bool) (*Lease, e
 	e.takeGate(shared)
 	e.accessed = time.Now()
 	s.mu.Unlock()
-	return &Lease{Dir: s.repoDir(key), store: s, entry: e, shared: shared}, nil
+	return &Lease{Dir: s.repoDir(key), store: s, entry: e, shared: shared, gated: true}, nil
 }
 
 // unpinWaiter releases a caller that waited for the gate and gave up.
@@ -309,7 +313,12 @@ func (s *Store) unpinWaiter(e *entry, shared bool) {
 
 // reconcileHold is a test seam that pauses a reconciliation goroutine after
 // it takes its lease, so tests can observe Close joining it deterministically.
-var reconcileHold func()
+// reconcileCommitHold pauses one that is about to write its refs, past the
+// point where a queued request can still cancel it.
+var (
+	reconcileHold       func()
+	reconcileCommitHold func()
+)
 
 // ReconcileIdleWait bounds how long a scheduled reconciliation waits for its
 // scope to go idle before it gives up and leaves the trigger due. Tests
@@ -440,7 +449,7 @@ func (s *Store) acquireIdle(key string, e *entry, cancel context.CancelFunc) *Le
 			e.writer = true
 			e.cancelMaint = cancel
 			s.mu.Unlock()
-			return &Lease{Dir: s.repoDir(key), store: s, entry: e}
+			return &Lease{Dir: s.repoDir(key), store: s, entry: e, gated: true}
 		}
 		s.mu.Unlock()
 		if time.Now().After(deadline) {
@@ -543,10 +552,11 @@ func (l *Lease) release(foreground bool) {
 	// Writers rescan their scope while still holding its exclusive gate,
 	// before taking the global mutex, so the walk does not block every
 	// other scope's gate operations. Readers skip the rescan; nothing they
-	// do changes the scope's object packs.
+	// do changes the scope's object packs. Neither does a maintenance step
+	// that failed while ungated.
 	var measured scopeMeasure
 	haveSize := false
-	if !l.shared {
+	if l.gated && !l.shared {
 		if m, err := measureScope(filepath.Dir(l.Dir)); err == nil {
 			measured, haveSize = m, true
 		}
@@ -564,8 +574,10 @@ func (l *Lease) release(foreground bool) {
 	if foreground {
 		flush = e.claimAccessFlushLocked(now)
 	}
-	e.dropGate(l.shared)
-	e.signalGate()
+	if l.gated {
+		e.dropGate(l.shared)
+		e.signalGate()
+	}
 	e.users--
 	// Any overage from interrupted metadata writes is reclaimed when leases end.
 	_ = s.makeRoomLocked(0)

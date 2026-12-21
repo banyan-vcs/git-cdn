@@ -26,6 +26,12 @@ type RepackOptions struct {
 
 const MinimumGCRetention = 14 * 24 * time.Hour
 
+// stageHold and installHold are test seams that pause a staged maintenance
+// step: the first once it has let go of the gate and its Git work in the
+// staging copy is about to start, the second once it has taken the gate back
+// and is about to install.
+var stageHold, installHold func()
+
 // regularPackCount counts the object packs a geometric repack may rewrite:
 // those without a cruft .mtimes sidecar.
 func regularPackCount(dir string) int {
@@ -42,9 +48,7 @@ func regularPackCount(dir string) int {
 // Caller holds mu. Idle-only maintenance shares the same gate as hydration,
 // ref reconciliation and serving views; queued requests also pin repositories.
 // A release may queue a collection or a geometric repack. The bitmap step is
-// queued by a scan only: any request that arrives cancels it, so a repository
-// with steady traffic would otherwise restart it in every gap between two
-// requests.
+// left to the scan and to the repack that drops the index.
 func (s *Store) queueRepackLocked(e *entry, scan bool) {
 	if s.repackQueue == nil || s.maintenance.Err() != nil || e.repackPending || e.users != 0 {
 		return
@@ -127,10 +131,12 @@ func (s *Store) maintain() {
 				timeout = s.repack.GCTimeout
 			}
 			ctx, cancel := context.WithTimeout(s.maintenance, timeout)
-			// Let queued requests preempt long maintenance; it retries later.
+			// A request that queues now cancels the completeness walk and
+			// the staging of a rewrite. Once the staging copy exists the
+			// step lets go of the gate, see reopen, and runs to its end.
 			e.cancelMaint = cancel
 			s.mu.Unlock()
-			l := &Lease{Dir: s.repoDir(key), store: s, entry: e}
+			l := &Lease{Dir: s.repoDir(key), store: s, entry: e, gated: true}
 			// A geometric repack goes ahead of the bitmap step when it has
 			// work: it drops the index the step would write.
 			operation := "repack"
@@ -160,10 +166,10 @@ func (s *Store) maintain() {
 				l.release(false)
 				continue
 			}
-			// A queued request cancels maintenance to proceed. That is
-			// neither a failure nor a success: the attempt counts for
-			// nothing and the next trigger retries at the same delay. The
-			// cause is read before the deadline is released.
+			// A queued request cancels the walk or the staging of a step to
+			// proceed. That is neither a failure nor a success: the attempt
+			// counts for nothing and the next trigger retries at the same
+			// delay. The cause is read before the deadline is released.
 			preempted := errors.Is(ctx.Err(), context.Canceled) && s.maintenance.Err() == nil
 			cancel()
 			attrs := []slog.Attr{slog.Int64("duration_ms", time.Since(started).Milliseconds()), slog.Bool("changed", changed)}
@@ -248,6 +254,59 @@ func (l *Lease) Repack(ctx context.Context) (bool, error) {
 
 func (l *Lease) Collect(ctx context.Context) (bool, error) {
 	return l.rewrite(ctx, true, time.Now())
+}
+
+// reopen lets go of the exclusive gate while Git works in the staging copy
+// of a maintenance step. The scope stays pinned: requests are served from it
+// meanwhile, eviction leaves it alone, and from here no request cancels the
+// step.
+func (l *Lease) reopen() {
+	s, e := l.store, l.entry
+	s.mu.Lock()
+	e.cancelMaint = nil
+	e.dropGate(false)
+	e.signalGate()
+	s.mu.Unlock()
+	l.gated = false
+}
+
+// regate takes the exclusive gate back for the install of a staged step. It
+// waits as a writer, so fresh readers queue behind it instead of starving
+// it, and it is not registered for preemption: an install is a few renames
+// and at most one ref transaction, which a request arriving meanwhile waits
+// for.
+func (l *Lease) regate(ctx context.Context) error {
+	s, e := l.store, l.entry
+	s.mu.Lock()
+	e.writers++
+	for !e.gateReady(false) {
+		if ctx.Err() != nil {
+			e.writers--
+			s.mu.Unlock()
+			return ctx.Err()
+		}
+		changed := e.changed
+		s.mu.Unlock()
+		select {
+		case <-changed:
+			s.mu.Lock()
+		case <-ctx.Done():
+			s.mu.Lock()
+			e.writers--
+			s.mu.Unlock()
+			return ctx.Err()
+		}
+	}
+	if ctx.Err() != nil {
+		// The step is being stopped: its install is not begun.
+		e.writers--
+		s.mu.Unlock()
+		return ctx.Err()
+	}
+	e.takeGate(false)
+	s.mu.Unlock()
+	l.gated = true
+	return nil
 }
 
 // rewriteHeadroom is what a rewrite may add to the object directory beyond
@@ -357,6 +416,7 @@ func (l *Lease) rewrite(ctx context.Context, collect bool, now time.Time) (bool,
 	// the budget again.
 	l.store.mu.Lock()
 	budget := min(objectBytes+rewriteHeadroom(objectBytes, indexBytes), l.store.maxBytes.Load()-l.entry.size)
+	writes := l.entry.writes
 	l.store.mu.Unlock()
 	if budget <= 0 {
 		return false, nil
@@ -381,6 +441,13 @@ func (l *Lease) rewrite(ctx context.Context, collect bool, now time.Time) (bool,
 	shared, err := stageScope(ctx, l.Dir, stage)
 	if err != nil {
 		return false, err
+	}
+	// The staging copy is the scope as it was under the gate. Git works on
+	// it without the gate; the packs a hydration lands meanwhile are not
+	// among the files the install removes, so they stay beside the new ones.
+	l.reopen()
+	if hold := stageHold; hold != nil {
+		hold()
 	}
 	newBytes := func() (int64, error) {
 		var size int64
@@ -476,6 +543,21 @@ func (l *Lease) rewrite(ctx context.Context, collect bool, now time.Time) (bool,
 	files, err := os.ReadDir(filepath.Join(stage, "objects", "pack"))
 	if err != nil {
 		return false, err
+	}
+	if err := l.regate(ctx); err != nil {
+		return false, err
+	}
+	if hold := installHold; hold != nil {
+		hold()
+	}
+	// A collection only while nothing has written to the scope since the
+	// staging copy was made (entry.writes).
+	l.store.mu.Lock()
+	stale := collect && l.entry.writes != writes
+	l.store.mu.Unlock()
+	if stale {
+		logging.Logger(ctx, l.store.Git.Logger()).DebugContext(ctx, "cache collection left uninstalled", "reason", "scope_changed")
+		return false, nil
 	}
 	keep := make(map[string]bool)
 	changed := false

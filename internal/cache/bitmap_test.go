@@ -211,9 +211,7 @@ func TestAScopeOfManyPacksIsLeftToItsCollection(t *testing.T) {
 	require.Equal(t, 10, packCount(lease.Dir))
 }
 
-// A release does not queue the bitmap step, only a scan does: a request
-// arriving mid-step cancels it, and a repository with steady traffic would
-// restart the step in every gap between two requests.
+// A release does not queue the bitmap step, only a scan does.
 func TestOnlyAScanQueuesTheBitmapStep(t *testing.T) {
 	s, l, _ := compactLease(t)
 	key := l.entry.key

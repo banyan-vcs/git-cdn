@@ -25,6 +25,7 @@ The command writes structured JSON to stderr. INFO is the default; use `--log-le
 | `response pack cache entry invalidated` / `response pack cache pruned` / `response pack cache superseded` | WARN / INFO | cache_key; size_mismatch and expected/actual bytes, or entries_evicted/evicted_bytes and remaining budget, or the entries and bytes of the snapshots behind the two newest a repository has seen |
 | `response pack flush failed` | WARN | cache_key, safe error fields; the entry keeps serving, and the next start sweeps it |
 | `cache maintenance completed` | INFO, DEBUG when unchanged | cache_key, operation (repack/gc/bitmap), changed, duration_ms |
+| `cache collection left uninstalled` | DEBUG | cache_key, reason (scope_changed); a hydration or ref transaction changed the scope while the collection ran, and the attempt counts as skipped |
 | `commit-graph generation skipped` | WARN | cache_key, safe error fields; the collection itself still succeeds |
 | `SSH connection refused by authentication throttle` | WARN | remote_ip |
 | `Git cgroups ready` | INFO, once at start | parent, buckets, placement (fork or write), memory_bytes, cpu_quota_us |
