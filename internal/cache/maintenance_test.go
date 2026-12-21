@@ -132,6 +132,16 @@ func TestBackgroundRepackWaitsForQueuedRepositoryLease(t *testing.T) {
 	defer lease.Release()
 	require.Less(t, packCount(lease.Dir), before)
 	require.True(t, lease.complete(context.Background(), roots, false))
+	// The fixture's ten hydrations, and the repack that ran to its end,
+	// are in the duration histograms.
+	require.EqualValues(t, 10, s.Hydration().Count())
+	var repacked int64
+	for _, ran := range s.Maintenance().Series() {
+		if ran.Values[0] == "repack" {
+			repacked = ran.Histogram.Count()
+		}
+	}
+	require.GreaterOrEqual(t, repacked, int64(1), "the repack that ran to its end is not in the maintenance histogram")
 }
 
 // A request that preempts maintenance stops its completeness walk. The

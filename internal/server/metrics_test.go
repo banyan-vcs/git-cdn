@@ -12,6 +12,7 @@ import (
 
 	"gitlab.com/banyan-vcs/git-cdn/internal/cache"
 	"gitlab.com/banyan-vcs/git-cdn/internal/config"
+	"gitlab.com/banyan-vcs/git-cdn/internal/histogram"
 
 	"github.com/stretchr/testify/require"
 )
@@ -104,4 +105,43 @@ func TestMetricsDescribeRepositoriesWithoutNamingThem(t *testing.T) {
 	}
 	started := time.Unix(int64(values["gitcdn_process_start_time_seconds"]), 0)
 	require.WithinDuration(t, before, started, time.Minute)
+}
+
+// /metrics carries the node's durations as histograms in microseconds:
+// each request by kind and cache status, each locally served fetch by
+// where its response came from, each Git command's wait for a slot by
+// class, and each hydration.
+func TestMetricsCarryDurationsAsHistograms(t *testing.T) {
+	f := newFixture(t)
+	_, h := newCDN(t, f, nil)
+	advertisement, err := http.Get(h.URL + "/gitlab/Group/Repo.git/info/refs?service=git-upload-pack")
+	require.NoError(t, err)
+	advertisement.Body.Close()
+	body := fetchBody(f.tip)
+	responseBody(t, postFetch(t, h.URL, "/gitlab/Group/Repo.git/git-upload-pack", body, testAuthorization, nil))
+	responseBody(t, postFetch(t, h.URL, "/gitlab/Group/Repo.git/git-upload-pack", body, testAuthorization, nil))
+	values := metricsOf(t, h)
+	for name, want := range map[string]float64{
+		`gitcdn_request_duration_microseconds_count{kind="refs",cache_status="BYPASS"}`: 1,
+		`gitcdn_request_duration_microseconds_count{kind="fetch",cache_status="MISS"}`:  1,
+		`gitcdn_request_duration_microseconds_count{kind="fetch",cache_status="HIT"}`:   1,
+		`gitcdn_local_prepare_duration_microseconds_count{source="hydration"}`:          1,
+		`gitcdn_local_prepare_duration_microseconds_count{source="pack"}`:               1,
+		`gitcdn_hydration_duration_microseconds_count`:                                  1,
+	} {
+		require.Equal(t, want, values[name], name)
+	}
+	for _, class := range []string{"bulk", "short"} {
+		require.Positive(t, values[`gitcdn_git_queue_wait_microseconds_count{class="`+class+`"}`], class)
+	}
+	// The buckets are cumulative: the last holds every observation, the
+	// ones before it never outnumber it, and the sum is no less than the
+	// highest bound the observations passed.
+	const miss = `gitcdn_request_duration_microseconds_bucket{le="`
+	last := values[miss+`+Inf",kind="fetch",cache_status="MISS"}`]
+	require.Equal(t, float64(1), last)
+	for _, bound := range histogram.Bounds {
+		require.LessOrEqual(t, values[miss+strconv.FormatInt(bound, 10)+`",kind="fetch",cache_status="MISS"}`], last)
+	}
+	require.Positive(t, values[`gitcdn_request_duration_microseconds_sum{kind="fetch",cache_status="MISS"}`])
 }

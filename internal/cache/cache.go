@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"gitlab.com/banyan-vcs/git-cdn/internal/histogram"
 	"gitlab.com/banyan-vcs/git-cdn/internal/logging"
 	"gitlab.com/banyan-vcs/git-cdn/internal/nativegit"
 	"gitlab.com/banyan-vcs/git-cdn/internal/protocol"
@@ -28,6 +29,11 @@ type Store struct {
 	usedBytes     int64
 	reservedBytes int64
 	packCache     atomic.Int64
+	// hydrationDuration is how long the hydrations that fetched objects
+	// took; maintenanceDuration how long each finished repack, collection
+	// and bitmap step took, by kind.
+	hydrationDuration   histogram.Histogram
+	maintenanceDuration histogram.Group
 	// minFreeDisk is the free space the cache volume must keep, zero for
 	// none; diskLowState remembers whether the last check found the volume
 	// below it, so that each transition is logged once.

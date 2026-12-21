@@ -85,6 +85,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if cacheStatus == "" {
 				cacheStatus = "NONE"
 			}
+			s.requestDuration.Observe(time.Since(started), requestKind(r.URL.Path), cacheStatus)
 			attrs := []slog.Attr{slog.Int("status", status), slog.Int64("response_bytes", output.bytes.Load()),
 				slog.Int64("duration_ms", time.Since(started).Milliseconds()), slog.String("cache_status", cacheStatus), slog.Bool("panicked", panicked != nil)}
 			packStatus := output.Header().Get("X-GitCDN-Pack-Cache")

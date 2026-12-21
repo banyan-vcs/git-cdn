@@ -15,6 +15,7 @@ import (
 
 	"gitlab.com/banyan-vcs/git-cdn/internal/cache"
 	"gitlab.com/banyan-vcs/git-cdn/internal/config"
+	"gitlab.com/banyan-vcs/git-cdn/internal/histogram"
 	"gitlab.com/banyan-vcs/git-cdn/internal/nativegit"
 )
 
@@ -67,6 +68,11 @@ type Server struct {
 	fanoutSubs     atomic.Uint64
 	fanoutDetached atomic.Uint64
 	flightWaits    atomic.Uint64
+	// requestDuration is how long requests took, by kind and cache status;
+	// prepareDuration how long a locally served fetch took to have its
+	// response ready, by where the response came from.
+	requestDuration histogram.Group
+	prepareDuration histogram.Group
 	// zeroCopy is set for a listener without TLS: a stored response is then
 	// a file the connection sends itself, and needs no broadcast. TLS
 	// settings only change with a restart, so it is read without locking.

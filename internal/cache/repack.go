@@ -179,6 +179,7 @@ func (s *Store) maintain() {
 			s.mu.Lock()
 			e.cancelMaint = nil
 			if !preempted {
+				s.maintenanceDuration.Observe(time.Since(started), operation)
 				backoff := &e.repack
 				switch {
 				case collect:
