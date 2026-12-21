@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -380,6 +381,11 @@ func TestConcurrentScopePublicationStaysWithinLimit(t *testing.T) {
 	require.False(t, size > 100, "concurrent accounting exceeded limit: size=%d stats=%+v", size, s.Stats())
 	require.EqualValues(t, size, s.Stats().Bytes, "concurrent accounting exceeded limit: size=%d stats=%+v", size, s.Stats())
 	require.EqualValues(t, 0, s.Stats().ReservedBytes, "concurrent accounting exceeded limit: size=%d stats=%+v", size, s.Stats())
+}
+
+// fetchBounded runs one Git command in stage under the scope's growth bound.
+func (l *Lease) fetchBounded(ctx context.Context, stage string, env map[string]string, args ...string) error {
+	return l.runBounded(ctx, stage, func(ctx context.Context) error { return l.store.Git.Run(ctx, stage, nil, io.Discard, env, args...) })
 }
 
 func TestGrowingStagingRepositoryIsCancelled(t *testing.T) {

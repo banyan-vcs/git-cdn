@@ -25,6 +25,8 @@ var (
 	// because the scope's previous hydration failed inside its backoff
 	// window. The request passes through instead of repeating the attempt.
 	ErrHydrationBackoff = errors.New("cache hydration is backing off after a failure")
+	// errCacheLimit rejects a byte ceiling that is not positive.
+	errCacheLimit = errors.New("cache byte limit must be positive")
 )
 
 // The per-scope gate is a reader/writer lock expressed through fields guarded
@@ -99,6 +101,15 @@ type entry struct {
 	bitmap Backoff
 }
 
+// packBytes is what the scope's indexed response packs hold.
+func (e *entry) packBytes() int64 {
+	var total int64
+	for _, p := range e.packs {
+		total += p.size
+	}
+	return total
+}
+
 // Backoff spaces out retries of work that keeps failing. The first failure
 // waits base, each further failure doubles the delay up to limit, and any
 // success resets it. The zero value is healthy. It takes no lock of its
@@ -144,7 +155,6 @@ type Backoffs struct {
 	bound   int
 }
 
-// NewBackoffs returns a set that holds up to bound records.
 func NewBackoffs(bound int) Backoffs { return Backoffs{bound: bound} }
 
 // Wait reports how much longer the work for key must hold back: zero when
@@ -158,8 +168,8 @@ func (b *Backoffs) Blocked(key string, now time.Time) bool {
 	return !b.record(key).Due(now)
 }
 
-// Fail records a failure of key at now: the first one waits base, each
-// further one twice as long, up to limit.
+// Fail records a failure of key at now; the wait that follows is
+// Backoff's schedule.
 func (b *Backoffs) Fail(key string, now time.Time, base, limit time.Duration) {
 	if b.entries == nil {
 		b.entries = make(map[string]*Backoff)
@@ -362,14 +372,10 @@ func (s *Store) Scopes() []Scope {
 		if e.size <= 0 {
 			continue
 		}
-		one := Scope{Scope: key, Site: e.site, Bytes: e.size, LastAccess: e.accessed, Packs: len(e.packs)}
+		one := Scope{Scope: key, Site: e.site, Bytes: e.size, PackBytes: e.packBytes(), LastAccess: e.accessed, Packs: len(e.packs), Requests: e.recentRequests(hour)}
 		if one.Site == "" {
 			one.Site = UnknownSite
 		}
-		for _, p := range e.packs {
-			one.PackBytes += p.size
-		}
-		one.Requests = e.recentRequests(hour)
 		scopes = append(scopes, one)
 	}
 	slices.SortFunc(scopes, func(a, b Scope) int { return cmp.Compare(b.Bytes, a.Bytes) })
@@ -386,7 +392,7 @@ func (s *Store) Scopes() []Scope {
 // for a limit that then does not take.
 func (s *Store) SetMaxBytes(maxBytes int64) error {
 	if maxBytes <= 0 {
-		return fmt.Errorf("cache byte limit must be positive")
+		return errCacheLimit
 	}
 	s.mu.Lock()
 	inUse := s.reservedBytes
@@ -413,21 +419,9 @@ func (s *Store) SetMaxBytes(maxBytes int64) error {
 	return nil
 }
 
-func digest(s string) bool {
-	if len(s) != 64 {
-		return false
-	}
-	for _, c := range s {
-		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
-			return false
-		}
-	}
-	return true
-}
-
-func validKey(key string) bool {
-	return digest(key)
-}
+// digest reports whether s is a lowercase SHA-256 hex digest, the shape of
+// a scope key.
+func digest(s string) bool { return hexFixed(s, 64) }
 
 // Count logical regular-file bytes without following links outside a managed cache.
 func directorySize(path string) (int64, error) {
@@ -511,7 +505,7 @@ func measureScope(path string) (scopeMeasure, error) {
 // applyMeasureLocked publishes a scope rescan: the measured bytes plus the
 // response-pack bytes its index accounts for become the scope size, and the
 // difference reaches the store total. An index entry whose file the rescan
-// no longer saw leaves the index together with its bytes. Caller holds
+// did not see leaves the index together with its bytes. Caller holds
 // Store.mu.
 func (s *Store) applyMeasureLocked(e *entry, m scopeMeasure) {
 	for hexed, p := range e.packs {
@@ -629,7 +623,7 @@ func ensureDirectory(path string) error {
 }
 
 func (s *Store) ensureScope(key string) error {
-	for _, path := range []string{filepath.Join(s.Root, "repos"), filepath.Join(s.Root, "repos", key)} {
+	for _, path := range []string{filepath.Join(s.Root, "repos"), s.scopeDir(key)} {
 		if err := ensureDirectory(path); err != nil {
 			return err
 		}
@@ -665,7 +659,7 @@ func (s *Store) makeRoomLocked(additional int64) error {
 	})
 	var evictErr error
 	for _, e := range candidates {
-		path := filepath.Join(s.Root, "repos", e.key)
+		path := s.scopeDir(e.key)
 		// Only the rename runs under the mutex: a repository that cannot be
 		// moved — a response still streaming on Windows holds its files —
 		// is skipped, and the bytes are deleted afterwards off the lock.
