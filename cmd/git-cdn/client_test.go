@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+
+	"gitlab.com/banyan-vcs/git-cdn/internal/cgroup"
 )
 
 // fakeAdmin implements just enough of the operations endpoint to exercise
@@ -114,12 +116,12 @@ func TestStatusCommandPrintsSummary(t *testing.T) {
 }
 
 func TestIsolationLineDescribesTheControlGroups(t *testing.T) {
-	require.Equal(t, "git       not confined to control groups", isolationLine(isolationPayload{}))
+	require.Equal(t, "git       not confined to control groups", isolationLine(cgroup.Status{}))
 	require.Equal(t, "git       32 groups under /sys/fs/cgroup/git-cdn, placed by fork, 2.0 GiB and 2 CPU cores per group, 3 memory kills",
-		isolationLine(isolationPayload{Enabled: true, Parent: "/sys/fs/cgroup/git-cdn", Buckets: 32, Placement: "fork", MemoryBytes: 2 << 30, CPUQuotaUS: 200000, MemoryKills: 3}))
-	require.Equal(t, "git       4 groups under /service, placed by write, no limits", isolationLine(isolationPayload{Enabled: true, Parent: "/service", Buckets: 4, Placement: "write"}))
+		isolationLine(cgroup.Status{Enabled: true, Parent: "/sys/fs/cgroup/git-cdn", Buckets: 32, Placement: "fork", MemoryBytes: 2 << 30, CPUQuotaUS: 200000, MemoryKills: 3}))
+	require.Equal(t, "git       4 groups under /service, placed by write, no limits", isolationLine(cgroup.Status{Enabled: true, Parent: "/service", Buckets: 4, Placement: "write"}))
 	require.Equal(t, "git       8 groups under /service, placed by write, 0.5 CPU cores per group",
-		isolationLine(isolationPayload{Enabled: true, Parent: "/service", Buckets: 8, Placement: "write", CPUQuotaUS: 50000}))
+		isolationLine(cgroup.Status{Enabled: true, Parent: "/service", Buckets: 8, Placement: "write", CPUQuotaUS: 50000}))
 }
 
 func TestScopesCommandShowsHashNotName(t *testing.T) {
