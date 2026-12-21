@@ -4,7 +4,7 @@ Git CDN can terminate SSH and authenticate to a configured Git SSH origin using 
 
 ## Logging and embedding
 
-The command passes its standard `slog.Logger` to the SSH frontend. Each validated exec emits a completion summary containing repository, command, upstream user, cache status, exit status, duration and stdout byte count. Handshake failures use debug diagnostics. Passwords, packet bodies and origin stderr are never included. A byte count covers protocol output, not only pack bytes; `NONE` means no fetch response path was selected.
+The command passes its standard `slog.Logger` to the SSH frontend; [Core request logging](logging.md) has the events and their fields. Handshake failures are logged at DEBUG. Passwords, packet bodies and origin stderr are never included, and a `NONE` cache status means no fetch response path was selected.
 
 Embedded users can pass `WithLogger`, `WithConnContext` and `WithSessionContext` options to `sshproxy.New`. Connection context enrichment runs before the handshake; session enrichment runs for each validated exec and receives `SessionInfo`, without passwords or packet data. Callbacks may run concurrently and must derive from the supplied context to preserve deadlines and cancellation; a nil result keeps the original context. Logger handlers can then associate sessions with application-specific request IDs without adding logging backend dependencies to Git CDN.
 
@@ -26,7 +26,7 @@ go build -o bin/git-cdn ./cmd/git-cdn
 ./bin/git-cdn serve --config config.ssh.example.yaml
 ```
 
-HTTP and SSH run together. `ssh.listen` defaults to loopback port 2222, `ssh.max_connections` to 16, and `ssh.allowed_users` to `[git]`. Upstream `user` overrides the incoming SSH username; omitting it forwards an allowed incoming username. Each connection accepts at most four session channels. A 15-second handshake bound, the request deadline and the configured write idle timeout bound transport use.
+HTTP and SSH run together. `ssh.listen` defaults to loopback port 2222, `ssh.max_connections` to 16, and `ssh.allowed_users` to `[git]`. Upstream `user` overrides the incoming SSH username; omitting it forwards an allowed incoming username. Each connection accepts at most four session channels.
 
 A connection that completes the handshake must send its first exec within 15 seconds; keepalives do not extend that. The proxy accepts any password locally and the origin judges it, so without this bound a client that stays silent could hold every connection slot until the request deadline. The close is logged with the source address. A master connection warmed up by hand with `ssh -MN` sends no exec and is closed the same way; connections opened by `ControlMaster=auto`, and masters left behind by `ControlPersist`, have sent one and stay.
 
@@ -40,7 +40,7 @@ On a stop signal the SSH listener closes first and running sessions get fifteen 
 
 Single mode uses a direct repository path. Multi mode has `ssh.upstreams.<site>` and a leading `site/` path component. `path_prefix` prepends a fixed origin path. Repository case and optional `.git` aliases are preserved and normalized. Both SCP-style and `ssh://` client URLs work; paths are validated and forwarded relative to the configured origin.
 
-When both frontends run in single-upstream mode, SSH shares the HTTP upstream's cache scope by default: objects and response packs are keyed by the HTTP origin URL plus the client-visible repository path, so one repository is cached once for both protocols. Single mode declares that the two endpoints front the same origin; if they do not, split them into multi mode or pin distinct scopes. In multi-site mode, or when `cache_identity_url` is set, SSH keys its own scopes instead: the explicit URL associates SSH with an equivalent HTTP origin — set it only when the configured endpoints and paths represent the same repositories and Git read permission domain — and otherwise objects are keyed by SSH address, upstream username and path, still shared across password values.
+When both frontends run in single-upstream mode, SSH shares the HTTP upstream's cache scope by default, so one repository is cached once for both protocols; single mode declares that the two endpoints front the same origin, and if they do not, split them into multi mode or pin distinct scopes. In multi-site mode, or when `cache_identity_url` is set, SSH keys its own scopes instead: the explicit URL associates SSH with an equivalent HTTP origin — set it only when the two endpoints hold the same repositories and Git read permission domain — and without it objects are keyed by SSH address, upstream username and path, still shared across password values.
 
 ## Automatic first-use host-key enrollment
 
@@ -74,7 +74,7 @@ GIT_SSH_COMMAND='sshpass -f ~/.git-cdn/password ssh -p 2222' \
   git clone git@cdn.example:owner/repository.git
 ```
 
-SSH libraries can supply the password directly; neither the server nor the Go implementation depends on `sshpass`. No token issuer or platform-specific domain is built into Git CDN. The caller owns credential retrieval and refresh. An already established SSH connection cannot replace its password when a file changes; reconnect after renewal or expiry.
+SSH libraries can supply the password directly; neither the server nor the Go implementation depends on `sshpass`. The caller owns credential retrieval and refresh. An already established SSH connection cannot replace its password when a file changes; reconnect after renewal or expiry.
 
 Only the origin judges a password. A password it rejects is also the signal of a brute-force run, which the origin would otherwise see as coming from the CDN's own address — and lock out that address, and every user behind it. After twenty rejected passwords from one source address within a minute, the CDN closes that address's connections for five minutes without contacting the origin, and a connection attempted during the block restarts it. A successful authentication forgets the address's failures, so mistyped passwords do not add up. The bound is per source address: a large fleet sharing one address with an expired token is blocked like an attacker until the token is fixed.
 
@@ -82,11 +82,11 @@ Only the origin judges a password. A password it rejects is also the signal of a
 
 The frontend accepts Git upload-pack and receive-pack commands, the LFS commands below, and the `GIT_PROTOCOL` environment request. Shell, PTY, arbitrary commands and forwarding channels are rejected. SSH transport acceptance is not repository authorization: the origin validates the password and selected repository operation before cache access. Invalid passwords, access denial and missing repositories never authorize local objects.
 
-V2 discovery and client ls-refs are relayed. A supported fetch with `done` can use local objects after a fresh origin ls-refs query with the same password. Sessions that ask for the same repository with the same password at the same time share one probe connection; each receives the leader's fresh result, so authorization stays live while a fleet cloning one repository costs a single probe. Wanted roots, haves and tags follow the HTTP eligibility policy: roots are fetched over a new SSH session and received with native `index-pack --fix-thin --strict`, then checked and published through the common cache. Native Git, HTTP, SSH and cache maintenance share the process budget and repository leases.
+V2 discovery and client ls-refs are relayed. A supported fetch with `done` can use local objects after a fresh origin ls-refs query with the same password. Sessions that ask for the same repository with the same password at the same time share one probe connection, as concurrent HTTP requests do ([Authorization probes](configuration.md#authorization-probes)). Wanted roots, haves and tags follow the HTTP eligibility policy: roots are fetched over a new SSH session and received with native `index-pack --fix-thin --strict`, then checked and published through the common cache. Native Git, HTTP, SSH and cache maintenance share the process budget and repository leases.
 
-Completed local responses spool before commitment, preserving fallback after generation failure. The SSH command then closes with a successful exit status, as native upload-pack does after a completed fetch. A negotiation-only fetch switches the remaining session to upstream passthrough; the proxy does not mix origin negotiation state with local state. Ordinary incremental Git fetch may take this path. A later complete clone can hydrate and reuse the updated cache.
+A completed local response closes the SSH command with a successful exit status, as native upload-pack does after a completed fetch ([Design](design.md#response-delivery-and-performance) has the spooling that keeps fallback possible). A negotiation-only fetch switches the remaining session to upstream passthrough; the proxy does not mix origin negotiation state with local state. Ordinary incremental Git fetch may take this path. A later complete clone can hydrate and reuse the updated cache.
 
-Shallow and filtered fetches are served locally like any other supported fetch. Unknown extensions, unadvertised wants, SHA-256, v0/v1 and push stay on the origin; haves that name commits outside the cached, authorized history and no advertised object are dropped from the request instead of sending the whole fetch upstream, and a round left with no have at all is answered with a NAK rather than a packfile (see [Design](design.md)). Passthrough streams bidirectionally with stderr, EOF and exit status. Session framing is handled separately from the stateless HTTP frontend.
+Shallow and filtered fetches are served locally like any other supported fetch. Unknown extensions, unadvertised wants, SHA-256, v0/v1 and push stay on the origin. Passthrough streams bidirectionally with stderr, EOF and exit status. Session framing is handled separately from the stateless HTTP frontend.
 
 ## Windows clients
 
@@ -110,6 +110,6 @@ Pure SSH LFS transfer uses bidirectional streaming with stdin EOF, stderr and th
 
 ## Validation
 
-Go integration tests create a password-authenticated local SSH origin and use standard Git/OpenSSH clients. They cover clone, URL alias cache reuse, origin updates, new-root hydration, shallow passthrough, revocation and rejected exec paths. LFS tests cover unchanged authentication JSON, binary passthrough, stderr/EOF/exit status, routing and rejected commands. With a native Git LFS client installed, an offline test verifies clone checkout, push upload and subsequent checkout using external HTTP object URLs. Tests use no external account or token issuer; CI installs the LFS client.
+The integration tests and what they cover: [Testing](testing.md#local-correctness). LFS tests cover unchanged authentication JSON, binary passthrough, stderr/EOF/exit status, routing and rejected commands, and with a native Git LFS client installed an offline test verifies clone checkout, push upload and subsequent checkout using external HTTP object URLs. Tests use no external account or token issuer; CI installs the LFS client.
 
 Live origin validation is separate: obtain a credential accepted by the actual SSH endpoint, verify its host key, then compare direct access with clone/fetch through a temporary CDN. Keep actual domains, credentials and generated results in local deployment configuration or ignored artifacts.

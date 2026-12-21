@@ -105,7 +105,8 @@ is still the cleaner path — nothing has to be cut when the signal arrives.
 `reload` re-reads the YAML the node started from and applies the
 reloadable subset live:
 
-- `max_cache_bytes`, `max_pack_cache_bytes`, `max_temp_response_bytes`
+- `max_cache_bytes`, `max_pack_cache_bytes`, `max_temp_response_bytes`,
+  `min_free_disk_bytes`
 - `max_concurrent_requests`, `max_requests_per_second` (the token bucket
   restarts full; requests already running finish on the limits they
   started with, and stay counted until they do)

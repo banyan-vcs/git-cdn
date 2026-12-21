@@ -5,29 +5,19 @@
 An HTTP Git caching proxy built with Go and native Git. The CDN runs on its
 own domain, such as `git-cdn.example`; clients connect to it, and it
 contacts the configured origin with the request's upstream credentials.
-Cacheable objects are served locally — but only after the origin has
-authorized the request.
 
 - CI fleets, build agents and developer machines refetch the same
   repositories; a cache in between moves those bytes once per cache.
 - Authorization stays live: every locally served fetch is authorized at the
   origin with the caller's own credentials; cached objects never authorize
   a read.
-- Clients stay plain git — only the URL changes. Native Git does
-  negotiation, object receipt and pack generation; Go does routing,
-  authorization, cache publication and resource limits.
+- Clients stay plain git — only the URL changes.
 
 ## Architecture
 
 <p align="center">
   <img src="docs/assets/architecture.svg" width="780" alt="git-cdn architecture: git and SSH clients reach the HTTP v2 frontend or the SSH password proxy; a routing and eligibility policy sends cacheable v2 fetches, including shallow and filtered ones, through authorization, verification, exact-OID hydration and local upload-pack over a persistent object cache with LRU, geometric repack and cruft GC, while push, want-ref, SHA-256, v0/v1 and LFS requests pass through to the origin">
 </p>
-
-Discovery and client ls-refs always go to the origin. A v2 fetch whose
-wants are currently advertised OIDs runs locally, shallow and filtered
-fetches included: authorize, verify the dependency graph, hydrate missing
-roots by exact OID, then serve from local upload-pack through a bounded
-response spool. Everything else is forwarded untouched.
 
 | Request | Behavior |
 | --- | --- |
@@ -72,10 +62,7 @@ Point existing checkouts at the CDN — plain git, no plugins:
 git config --global url."https://git-cdn.example/".insteadOf "https://gitlab.com/"
 ```
 
-Operate the running node with the same binary: `git-cdn status`,
-`scopes`, `drain --wait`, `undrain` and `reload` drive the loopback admin
-endpoint, and `git-cdn version` prints the build version
-([docs/cli.md](docs/cli.md)).
+Operate the running node with the same binary ([docs/cli.md](docs/cli.md)).
 
 Credentials are provided for the **CDN domain** and forwarded to the
 origin on every fetch ([client credentials](docs/configuration.md#client-credentials)).
@@ -84,23 +71,9 @@ The rewrite also affects push, which the CDN forwards to the upstream.
 ## Modes
 
 Single site maps repository paths directly to one host; multi-site selects
-the host by the first path segment. Two upstreams need a
-`credential_host` each, so that credentials for one are never sent to the
-other:
-
-```yaml
-mode: multi
-upstreams:
-  gitlab: { url: https://gitlab.com, credential_host: git-cdn-gitlab.example }
-  github: { url: https://github.com, credential_host: git-cdn-github.example }
-```
-
-```text
-https://git-cdn-gitlab.example/gitlab/group/repo.git   → https://gitlab.com/group/repo.git
-https://git-cdn-github.example/github/owner/repo.git   → https://github.com/owner/repo.git
-```
-
-Mode inference, credential hosts and URL normalization:
+the host by the first path segment. Two upstreams need a `credential_host`
+each, so that credentials for one are never sent to the other. Mode
+inference, credential hosts and URL normalization:
 [docs/configuration.md](docs/configuration.md#modes).
 
 ## Documentation
@@ -112,12 +85,13 @@ Mode inference, credential hosts and URL normalization:
 | [docs/cache-policy.md](docs/cache-policy.md) | Size admission, LRU, lease protection, repack, GC retention, ref storage and migration |
 | [docs/ssh.md](docs/ssh.md) | SSH password proxy and Git LFS passthrough |
 | [docs/http-security.md](docs/http-security.md) | Admission limits, response spools, multi-upstream credential binding |
+| [docs/logging.md](docs/logging.md) | The structured log: events, fields and what is never logged |
 | [docs/docker.md](docs/docker.md) | Compose quickstart, optional SSH, state management |
 | [docs/cli.md](docs/cli.md) | The `git-cdn` subcommands: serve, status, scopes, drain, undrain, reload, version |
 | [docs/protocol-probes.md](docs/protocol-probes.md) | Local Git checks behind the design |
 | [docs/testing.md](docs/testing.md) | CI matrix, live validation, measurement rules |
 
-Structured core logs trace repository access, live refs, upstream fallback, object hydration/reuse and pack preparation. Use `--log-level DEBUG` for native Git commands and lease/process queue times. Errors retain stages, system errors and exit codes without logging credentials, packet bodies or command arguments. See [Core request logging](docs/logging.md) for events and fields. A Grafana dashboard for `/metrics` is kept in [dashboards/git-cdn.json](dashboards/git-cdn.json); see [Health and metrics](docs/configuration.md#health-and-metrics) for importing it.
+Core logs are structured JSON and omit credentials, packet bodies and command arguments ([Core request logging](docs/logging.md)). A Grafana dashboard for `/metrics` is kept in [dashboards/git-cdn.json](dashboards/git-cdn.json); see [Health and metrics](docs/configuration.md#health-and-metrics) for importing it.
 
 ## Validation
 
@@ -127,7 +101,7 @@ go test -race ./...
 go vet ./...
 ```
 
-346 test functions across 64 files plus a fuzz target; CI runs
+356 test functions across 65 files plus a fuzz target; CI runs
 `go test -race` on Linux and macOS against an authenticated
 `git http-backend` with standard Git clients ([docs/testing.md](docs/testing.md)).
 
