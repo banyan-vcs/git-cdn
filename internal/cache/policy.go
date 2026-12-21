@@ -442,10 +442,7 @@ type scopeMeasure struct {
 // measureScope walks a scope once and reports what capacity accounting and
 // the maintenance queue need. Links and directories are not counted.
 func measureScope(path string) (scopeMeasure, error) {
-	var m scopeMeasure
-	packCache := filepath.Join(path, "packcache")
-	objectPacks := filepath.Join(path, "repo.git", "objects", "pack")
-	var packs, cruft map[string]bool
+	w := scopeWalker{packCache: filepath.Join(path, "packcache"), objectPacks: filepath.Join(path, "repo.git", "objects", "pack")}
 	err := filepath.WalkDir(path, func(p string, d fs.DirEntry, err error) error {
 		if os.IsNotExist(err) {
 			return nil
@@ -453,53 +450,70 @@ func measureScope(path string) (scopeMeasure, error) {
 		if err != nil {
 			return err
 		}
-		if !d.Type().IsRegular() {
-			return nil
-		}
-		info, err := d.Info()
-		if os.IsNotExist(err) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		if filepath.Dir(p) == packCache {
-			// Response-pack bytes are counted through the index, not here.
-			// A published file is named by its entry under either name:
-			// in place, or under the staging suffix until its flush.
-			if hexed, size, tag, _ := packFileName(filepath.Base(p)); hexed != "" {
-				if m.packFiles == nil {
-					m.packFiles = make(map[string]struct{})
-				}
-				m.packFiles[packName(hexed, size, tag)] = struct{}{}
-			}
-			return nil
-		}
-		m.size += info.Size()
-		if filepath.Dir(p) == objectPacks {
-			switch filepath.Ext(p) {
-			case ".pack":
-				if packs == nil {
-					packs = make(map[string]bool)
-				}
-				packs[strings.TrimSuffix(p, ".pack")] = true
-			case ".mtimes":
-				if cruft == nil {
-					cruft = make(map[string]bool)
-				}
-				cruft[strings.TrimSuffix(p, ".mtimes")] = true
-			case ".bitmap":
-				m.bitmap = true
-			}
-		}
-		return nil
+		return w.add(p, d)
 	})
-	for pack := range packs {
-		if !cruft[pack] {
-			m.regularPacks++
+	for pack := range w.packs {
+		if !w.cruft[pack] {
+			w.regularPacks++
 		}
 	}
-	return m, err
+	return w.scopeMeasure, err
+}
+
+// scopeWalker accounts the entries of one scope walk.
+type scopeWalker struct {
+	scopeMeasure
+	packCache, objectPacks string
+	packs, cruft           map[string]bool
+}
+
+// add accounts one entry of the walk.
+func (w *scopeWalker) add(p string, d fs.DirEntry) error {
+	if !d.Type().IsRegular() {
+		return nil
+	}
+	if filepath.Dir(p) == w.packCache {
+		// Response-pack bytes are counted through the index, not here. A
+		// published file is named by its entry under either name: in place,
+		// or under the staging suffix until its flush. Only the name is
+		// read. The flush may be renaming the file this instant, and where
+		// a listed file is stat'ed only on request — Linux, macOS — the
+		// stat would say it is gone and the index would lose an entry that
+		// is there; the next request then regenerates a response it has. A
+		// file that is really gone leaves the index at its next lookup.
+		if hexed, size, tag, _ := packFileName(d.Name()); hexed != "" {
+			if w.packFiles == nil {
+				w.packFiles = make(map[string]struct{})
+			}
+			w.packFiles[packName(hexed, size, tag)] = struct{}{}
+		}
+		return nil
+	}
+	info, err := d.Info()
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	w.size += info.Size()
+	if filepath.Dir(p) == w.objectPacks {
+		switch filepath.Ext(p) {
+		case ".pack":
+			if w.packs == nil {
+				w.packs = make(map[string]bool)
+			}
+			w.packs[strings.TrimSuffix(p, ".pack")] = true
+		case ".mtimes":
+			if w.cruft == nil {
+				w.cruft = make(map[string]bool)
+			}
+			w.cruft[strings.TrimSuffix(p, ".mtimes")] = true
+		case ".bitmap":
+			w.bitmap = true
+		}
+	}
+	return nil
 }
 
 // applyMeasureLocked publishes a scope rescan: the measured bytes plus the
