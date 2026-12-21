@@ -229,4 +229,12 @@ func TestRunnerKeepsASlotForShortCommands(t *testing.T) {
 	short()
 	require.ErrorIs(t, <-secondDone, context.Canceled)
 	require.ErrorIs(t, <-shortDone, context.Canceled)
+	// Each command that got a slot is in the queue-wait histogram, under
+	// its class.
+	waited := runner.QueueWait().Series()
+	require.Len(t, waited, 2)
+	require.Equal(t, []string{"bulk"}, waited[0].Values)
+	require.EqualValues(t, 2, waited[0].Histogram.Count())
+	require.Equal(t, []string{"short"}, waited[1].Values)
+	require.EqualValues(t, 1, waited[1].Histogram.Count())
 }

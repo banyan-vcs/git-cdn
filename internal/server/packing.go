@@ -561,6 +561,15 @@ func (s *Server) prepareObjects(ctx context.Context, identity, site string, fetc
 		}
 		attrs = append(attrs, slog.String("cache_status", status), slog.Bool("pack_cache_hit", packHit), slog.Int64("response_bytes", responseBytes))
 		logging.Logger(ctx, s.logger).LogAttrs(ctx, slog.LevelInfo, "local fetch prepared", attrs...)
+		// Where the response came from says what the wait was made of: a
+		// stored pack, the cached objects, or a hydration first.
+		source := "objects"
+		if status == "MISS" {
+			source = "hydration"
+		} else if packHit {
+			source = "pack"
+		}
+		s.prepareDuration.Observe(time.Since(started), source)
 	}()
 	key := s.packCacheKey(identity, fetch, data, snapshot)
 	// A generation is remembered by its response key; a request that has

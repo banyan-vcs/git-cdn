@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"gitlab.com/banyan-vcs/git-cdn/internal/cache"
+	"gitlab.com/banyan-vcs/git-cdn/internal/histogram"
 )
 
 // writeMetrics renders /metrics in the Prometheus text format. Every sample
@@ -22,6 +23,34 @@ func (s *Server) writeMetrics(w io.Writer) {
 	}
 	labeled := func(name, label, value string, n int64) {
 		fmt.Fprintf(&out, "%s{%s=%q} %d\n", name, label, value, n)
+	}
+	// A histogram in whole microseconds: the buckets cumulative, then the
+	// sum and the count.
+	histogramOf := func(name string, h *histogram.Histogram, names, values []string) {
+		var extra strings.Builder
+		for i, value := range values {
+			fmt.Fprintf(&extra, ",%s=%q", names[i], value)
+		}
+		var cumulative int64
+		for i, bound := range histogram.Bounds {
+			cumulative += h.Bucket(i)
+			fmt.Fprintf(&out, "%s_bucket{le=\"%d\"%s} %d\n", name, bound, extra.String(), cumulative)
+		}
+		cumulative += h.Bucket(len(histogram.Bounds))
+		fmt.Fprintf(&out, "%s_bucket{le=\"+Inf\"%s} %d\n", name, extra.String(), cumulative)
+		braces := ""
+		if len(values) > 0 {
+			braces = "{" + strings.TrimPrefix(extra.String(), ",") + "}"
+		}
+		fmt.Fprintf(&out, "%s_sum%s %d\n%s_count%s %d\n", name, braces, h.Sum(), name, braces, h.Count())
+	}
+	group := func(name string, g *histogram.Group, names ...string) {
+		if g == nil {
+			return
+		}
+		for _, series := range g.Series() {
+			histogramOf(name, series.Histogram, names, series.Values)
+		}
 	}
 	stats := s.store.Stats()
 	gauge("gitcdn_local_requests_total", s.local.Load())
@@ -60,6 +89,11 @@ func (s *Server) writeMetrics(w io.Writer) {
 	// Zero without control groups; a repository whose responses keep
 	// failing while it climbs has a limit too small for its packing.
 	gauge("gitcdn_git_memory_kills_total", s.git.MemoryKills())
+	group("gitcdn_request_duration_microseconds", &s.requestDuration, "kind", "cache_status")
+	group("gitcdn_local_prepare_duration_microseconds", &s.prepareDuration, "source")
+	group("gitcdn_git_queue_wait_microseconds", s.git.QueueWait(), "class")
+	histogramOf("gitcdn_hydration_duration_microseconds", s.store.Hydration(), nil, nil)
+	group("gitcdn_maintenance_duration_microseconds", s.store.Maintenance(), "kind")
 
 	gauge("gitcdn_process_start_time_seconds", s.started.Unix())
 	overview := s.store.Overview(time.Now())

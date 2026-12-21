@@ -344,8 +344,8 @@ child-process environments.
 ## Health and metrics
 
 `GET /healthz` returns health status. `GET /metrics` exports the node's
-counters and gauges: every sample is an integer but the one ratio, and none
-names a repository.
+counters, gauges and histograms: every sample is an integer but the one
+ratio, and none names a repository.
 
 | Metric | Meaning |
 | --- | --- |
@@ -399,6 +399,24 @@ the scopes that hold cache bytes, and the other figures describe those:
   `gitcdn_disk_floor_bytes` is the `min_free_disk_bytes` floor it is held
   against, and `gitcdn_process_start_time_seconds` is when the process
   started.
+
+How long things took is exported as histograms in whole microseconds, read
+with `histogram_quantile` over the rate of a metric's `_bucket` series. The
+buckets start at 50 µs and end at five minutes.
+
+- `gitcdn_request_duration_microseconds{kind,cache_status}` times each HTTP
+  request to its end, streaming the response included; `kind` is `refs`,
+  `fetch`, `push` or `other`.
+- `gitcdn_local_prepare_duration_microseconds{source}` times a locally
+  served fetch, over HTTP or SSH, until its response was ready: `pack` for
+  a stored response replayed, `objects` for one packed from cached objects,
+  `hydration` when the objects were fetched first.
+- `gitcdn_git_queue_wait_microseconds{class}` is how long a Git command
+  waited for a process slot, `bulk` and `short` apart.
+- `gitcdn_hydration_duration_microseconds` and
+  `gitcdn_maintenance_duration_microseconds{kind}` time the hydrations that
+  fetched objects and the repacks, collections and bitmap steps that ran to
+  their end.
 
 These are counted when `/metrics` is scraped, so they are as fresh as the
 scrape. On a busy node the count holds the store lock for the pass over the

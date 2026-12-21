@@ -232,6 +232,7 @@ func (l *Lease) EnsureWith(ctx context.Context, roots []string, source HydrateSo
 			if hit {
 				logging.Logger(ctx, l.store.Git.Logger()).LogAttrs(ctx, slog.LevelDebug, "cache objects reused", attrs...)
 			} else {
+				l.store.hydrationDuration.Observe(time.Since(started))
 				logging.Logger(ctx, l.store.Git.Logger()).LogAttrs(ctx, slog.LevelInfo, "cache objects hydrated", attrs...)
 			}
 		case errors.Is(err, ErrHydrationBackoff):

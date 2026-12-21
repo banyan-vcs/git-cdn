@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"gitlab.com/banyan-vcs/git-cdn/internal/histogram"
 	"gitlab.com/banyan-vcs/git-cdn/internal/logging"
 	"gitlab.com/banyan-vcs/git-cdn/internal/protocol"
 )
@@ -347,6 +348,13 @@ func (s *Store) Stats() Stats {
 	defer s.mu.Unlock()
 	return Stats{Bytes: s.usedBytes, MaxBytes: s.maxBytes.Load(), ReservedBytes: s.reservedBytes, Entries: len(s.entries), Evictions: s.evictions, EvictedBytes: s.evictedBytes, Repacks: s.repacks, RepackFailed: s.repackFailed, RepackSkipped: s.repackSkipped, GCs: s.gcs, GCFailed: s.gcFailed, GCSkipped: s.gcSkipped, Bitmaps: s.bitmaps, BitmapFailed: s.bitmapFailed, BitmapSkipped: s.bitmapSkipped, Reconciles: s.reconciles, RootsRetired: s.rootsRetired}
 }
+
+// Hydration is how long the hydrations that fetched objects took.
+func (s *Store) Hydration() *histogram.Histogram { return &s.hydrationDuration }
+
+// Maintenance is how long the repacks, collections and bitmap steps that
+// ran to their end took, by kind.
+func (s *Store) Maintenance() *histogram.Group { return &s.maintenanceDuration }
 
 // Scope is one cached repository's share of the admin view: the scope key
 // is its directory hash, never a repository name.

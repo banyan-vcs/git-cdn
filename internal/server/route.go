@@ -18,6 +18,21 @@ type route struct {
 	endpoint string
 }
 
+// requestKind names what a request asked for — the advertisement, a fetch
+// or a push — from its path alone, so that a request turned away before it
+// was routed is told apart as well.
+func requestKind(path string) string {
+	switch {
+	case strings.HasSuffix(path, "/info/refs"):
+		return "refs"
+	case strings.HasSuffix(path, "/git-receive-pack"):
+		return "push"
+	case strings.HasSuffix(path, "/git-upload-pack"):
+		return "fetch"
+	}
+	return "other"
+}
+
 func (s *Server) resolve(r *http.Request) (route, error) {
 	var rt route
 	if strings.Contains(strings.ToLower(r.URL.EscapedPath()), "%2f") {

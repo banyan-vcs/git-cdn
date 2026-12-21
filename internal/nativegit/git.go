@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"gitlab.com/banyan-vcs/git-cdn/internal/cgroup"
+	"gitlab.com/banyan-vcs/git-cdn/internal/histogram"
 	"gitlab.com/banyan-vcs/git-cdn/internal/logging"
 )
 
@@ -26,6 +27,9 @@ type Runner struct {
 	// groups confines the Git processes to control groups; nil leaves
 	// them where the service runs.
 	groups cgroup.Confiner
+	// queueWait is how long commands waited for a slot, bulk and short
+	// apart.
+	queueWait histogram.Group
 }
 
 type Option func(*Runner)
@@ -39,6 +43,23 @@ func (r *Runner) Logger() *slog.Logger {
 		return slog.Default()
 	}
 	return r.logger
+}
+
+// QueueWait is how long Git commands waited for a process slot, "bulk" and
+// "short" apart: the classes of bulkCommand.
+func (r *Runner) QueueWait() *histogram.Group {
+	if r == nil {
+		return nil
+	}
+	return &r.queueWait
+}
+
+// commandClass names a command's class for the queue-wait histogram.
+func commandClass(bulk bool) string {
+	if bulk {
+		return "bulk"
+	}
+	return "short"
 }
 
 func New(binary string, concurrency int, options ...Option) (*Runner, error) {
@@ -132,11 +153,13 @@ func (r *Runner) Run(ctx context.Context, dir string, stdin io.Reader, stdout io
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	release, err := r.slots.acquire(ctx, bulkCommand(args))
+	bulk := bulkCommand(args)
+	release, err := r.slots.acquire(ctx, bulk)
 	if err != nil {
 		return err
 	}
 	queueTime = time.Since(started)
+	r.queueWait.Observe(queueTime, commandClass(bulk))
 	defer release()
 	childCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
