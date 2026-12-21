@@ -207,7 +207,7 @@
         an upstream response — HIT counts objects, not reused packs</div>
     </div>
     <p style="margin-top:26px;max-width:46em;color:var(--ink-soft)">
-      The behavior is pinned by 372 test functions across 68 files plus a
+      The behavior is pinned by 379 test functions across 69 files plus a
       fuzz target, race-enabled in CI, driving an authenticated
       <code>git http-backend</code> with standard Git clients —
       <a href="https://github.com/banyan-vcs/git-cdn/blob/next/docs/testing.md">docs/testing.md</a>.</p>
@@ -255,7 +255,10 @@
         from growing once the disk runs low; requests pass through to the
         origin meanwhile.</p></div>
       <div class="card"><h3><span class="glyph">⚙</span>Maintenance that behaves</h3>
-        <p>Geometric repack on idle repositories; cruft GC with a 14-day
+        <p>Geometric repack that starts on an idle repository and finishes
+        under traffic: Git works on a staging copy while requests keep
+        being served, and only the staging and the install take the
+        repository's exclusive gate. Cruft GC with a 14-day
         minimum retention window and its own deadline, rebuilding the
         commit-graph so ancestry checks stop at generation boundaries. A
         quiet repository of one or two packs gets a reachability bitmap,

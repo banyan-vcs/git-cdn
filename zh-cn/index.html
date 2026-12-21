@@ -196,7 +196,7 @@
         原站响应——HIT 针对对象，不是复用的 pack</div>
     </div>
     <p style="margin-top:26px;max-width:46em;color:var(--ink-soft)">
-      这些行为由 68 个文件中的 372 个测试函数和 1 个 fuzz 入口钉死，CI
+      这些行为由 69 个文件中的 379 个测试函数和 1 个 fuzz 入口钉死，CI
       带 race 检测运行，
       用标准 Git 客户端驱动带认证的 <code>git http-backend</code>——
       <a href="https://github.com/banyan-vcs/git-cdn/blob/next/docs/testing.md">docs/testing.md</a>。</p>
@@ -238,7 +238,9 @@
         <code>min_free_disk_bytes</code> 默认关闭；打开后可用空间低于水位
         时缓存不再增长，请求照常回源。</p></div>
       <div class="card"><h3><span class="glyph">⚙</span>守规矩的后台维护</h3>
-        <p>空闲仓库做 geometric repack；cruft GC 的保留窗口最短 14 天，
+        <p>geometric repack 在仓库空闲时开始，Git 在暂存副本上跑，期间
+        请求照常服务，不再被下一个请求打断——只有建副本和安装这两小段
+        占仓库的独占闸门。cruft GC 的保留窗口最短 14 天，
         有自己的时限，并顺带重建 commit-graph，让祖先判断停在
         generation 边界。空闲且只有一两个 pack 的仓库会得到一份可达性
         位图，clone 直接拷贝存好的对象，不再重新编码。失败保留原
