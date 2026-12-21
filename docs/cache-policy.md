@@ -12,7 +12,7 @@ Every locally served fetch, a response-pack hit included, reconciles cached refs
 
 ## Ref storage
 
-New object caches, hydration staging and client ref views use `git init --bare --ref-format=reftable`. Native Git 2.45+ is required, and startup probes this capability before opening the cache. Ref lookup and updates benefit from indexed storage and fewer loose files when repositories have many branches or tags. Upstream discovery and `ls-refs` continue to use live origin authorization.
+New object caches and hydration staging use `git init --bare --ref-format=reftable`. Native Git 2.45+ is required, and startup probes this capability before opening the cache. Ref lookup and updates benefit from indexed storage and fewer loose files when repositories have many branches or tags. A client ref view is written by the service instead: HEAD, config, alternates and one `packed-refs` file, which claims nothing about peeled tags so that Git peels them itself. Upstream discovery and `ls-refs` continue to use live origin authorization.
 
 HEAD is read and written through native Git, since the on-disk `HEAD` in a reftable repository is a compatibility marker. Ref update admission reserves room for new records, table-stack compaction and backend metadata; existing files repositories retain their packed-refs rewrite allowance. Repack and GC copy the repository's current backend into private staging and preserve its format.
 

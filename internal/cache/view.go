@@ -4,9 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"gitlab.com/banyan-vcs/git-cdn/internal/nativegit"
@@ -174,50 +174,84 @@ func uniqueOIDs(values []string) []string {
 	return unique
 }
 
-func (l *Lease) View(ctx context.Context, snapshot protocol.Snapshot, roots []string) (string, error) {
-	ctx = l.scope(ctx)
+// View writes the request's ref view: a bare files-format repository whose
+// one packed-refs file names the refs the roots authorize, over the scope's
+// objects through alternates. It is written without Git. upload-pack is the
+// only command that reads it, and a Git process costs a slot that hydration
+// fetches hold for seconds.
+func (l *Lease) View(_ context.Context, snapshot protocol.Snapshot, roots []string) (string, error) {
 	view, err := os.MkdirTemp(l.store.Tmp, "view-")
 	if err != nil {
 		return "", err
 	}
-	failed := true
-	defer func() {
-		if failed {
-			os.RemoveAll(view)
-		}
-	}()
-	g := l.store.Git
-	if err := g.InitBare(ctx, view); err != nil {
+	if err := writeView(view, filepath.Join(l.Dir, "objects"), snapshot, roots); err != nil {
+		os.RemoveAll(view)
 		return "", err
 	}
-	if err := os.WriteFile(filepath.Join(view, "objects", "info", "alternates"), []byte(filepath.Join(l.Dir, "objects")+"\n"), 0600); err != nil {
-		return "", err
-	}
-	allowed := make(map[string]bool)
+	return view, nil
+}
+
+func writeView(view, objects string, snapshot protocol.Snapshot, roots []string) error {
+	allowed := make(map[string]bool, len(roots))
 	for _, root := range roots {
 		allowed[root] = true
 	}
-	var updates strings.Builder
-	for _, ref := range snapshot.Refs {
-		if ref.Name == "HEAD" {
-			if ref.Symref != "" {
-				if err := g.SetHead(ctx, view, "ref: "+ref.Symref+"\n"); err != nil {
-					return "", err
-				}
-			} else if allowed[ref.OID] {
-				if err := g.SetHead(ctx, view, ref.OID+"\n"); err != nil {
-					return "", err
-				}
-			}
-		} else if allowed[ref.OID] {
-			fmt.Fprintf(&updates, "update %s %s\n", ref.Name, ref.OID)
+	for _, dir := range []string{"objects/info", "refs/heads", "refs/tags"} {
+		if err := os.MkdirAll(filepath.Join(view, dir), 0700); err != nil {
+			return err
 		}
 	}
-	if updates.Len() > 0 {
-		if err := g.Run(ctx, view, strings.NewReader(updates.String()), io.Discard, nil, "update-ref", "--stdin"); err != nil {
-			return "", err
+	for _, file := range []struct{ name, body string }{
+		{"HEAD", viewHead(snapshot.Refs, allowed)},
+		{"config", "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = true\n"},
+		{filepath.Join("objects", "info", "alternates"), objects + "\n"},
+		{"packed-refs", viewRefs(snapshot.Refs, allowed)},
+	} {
+		if err := os.WriteFile(filepath.Join(view, file.name), []byte(file.body), 0600); err != nil {
+			return err
 		}
 	}
-	failed = false
-	return view, nil
+	return nil
+}
+
+// viewHead is the HEAD file: where the snapshot's HEAD points when the
+// snapshot has one, else an unborn branch, as git init leaves it.
+func viewHead(refs []protocol.Ref, allowed map[string]bool) string {
+	for _, ref := range refs {
+		if ref.Name != "HEAD" {
+			continue
+		}
+		switch {
+		case ref.Symref != "":
+			return "ref: " + ref.Symref + "\n"
+		case allowed[ref.OID]:
+			return ref.OID + "\n"
+		}
+	}
+	return "ref: refs/heads/master\n"
+}
+
+// viewRefs is the packed-refs file: the refs whose object is a root, in the
+// byte order Git sorts refnames in. The header claims nothing about peeling.
+// A file that claims peeled tags has to carry a peeled line for every tag —
+// without it Git serves no peel for the tag — and the snapshot has a peeled
+// value only when the client asked ls-refs for one. Claiming nothing leaves
+// the peeling to Git, which reads the tag objects it advertises.
+func viewRefs(refs []protocol.Ref, allowed map[string]bool) string {
+	var listed []protocol.Ref
+	for _, ref := range refs {
+		if ref.Name != "HEAD" && allowed[ref.OID] {
+			listed = append(listed, ref)
+		}
+	}
+	slices.SortFunc(listed, func(a, b protocol.Ref) int { return strings.Compare(a.Name, b.Name) })
+	var out strings.Builder
+	out.WriteString("# pack-refs with: sorted \n")
+	for _, ref := range listed {
+		out.WriteString(ref.OID)
+		out.WriteByte(' ')
+		out.WriteString(ref.Name)
+		out.WriteByte('\n')
+	}
+	return out.String()
 }
