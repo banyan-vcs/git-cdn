@@ -207,7 +207,7 @@
         an upstream response — HIT counts objects, not reused packs</div>
     </div>
     <p style="margin-top:26px;max-width:46em;color:var(--ink-soft)">
-      The behavior is pinned by 379 test functions across 69 files plus a
+      The behavior is pinned by 382 test functions across 70 files plus a
       fuzz target, race-enabled in CI, driving an authenticated
       <code>git http-backend</code> with standard Git clients —
       <a href="https://github.com/banyan-vcs/git-cdn/blob/next/docs/testing.md">docs/testing.md</a>.</p>
@@ -248,7 +248,10 @@
         <p>A 20&nbsp;GiB default LRU budget across repositories, response
         packs included. Access times survive restarts; active leases and
         queued requests pin their repositories; evicted repositories hydrate
-        again on demand. Eviction moves a repository aside and deletes its
+        again on demand. Before a repository goes, its response packs are
+        dropped when they cover the shortage: they come back with one local
+        generation, its objects with a fetch from the origin. Eviction
+        moves a repository aside and deletes its
         contents in the background, so no request waits for another
         repository's files. An optional free-space floor
         (<code>min_free_disk_bytes</code>, off by default) stops the cache
