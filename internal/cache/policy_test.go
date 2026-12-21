@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -25,6 +26,36 @@ func testStore(t *testing.T, limit int64) *Store {
 	require.NoError(t, err)
 	t.Cleanup(func() { s.Close() })
 	return s
+}
+
+// listed is a directory entry as a walk on Linux or macOS sees it: the name
+// came from the listing, and the file may be gone by the time it is
+// stat'ed — a response pack that the flush is renaming into place.
+type listed string
+
+func (l listed) Name() string               { return string(l) }
+func (l listed) IsDir() bool                { return false }
+func (l listed) Type() fs.FileMode          { return 0 }
+func (l listed) Info() (fs.FileInfo, error) { return nil, fs.ErrNotExist }
+
+// A rescan accounts a response pack by its name alone. Moments after an
+// entry is stored the flush renames it from under the staging suffix, and
+// a walk that listed the file before that and stat'ed it after found
+// nothing: the index then lost an entry that was there, and the next
+// request regenerated a response it had.
+func TestARescanKeepsAPackTheFlushIsRenaming(t *testing.T) {
+	scope := t.TempDir()
+	w := scopeWalker{packCache: filepath.Join(scope, "packcache"), objectPacks: filepath.Join(scope, "repo.git", "objects", "pack")}
+	key := make([]byte, 32)
+	pending := testPackName(key, 23) + stagingSuffix
+	require.NoError(t, w.add(filepath.Join(w.packCache, pending), listed(pending)))
+	_, recorded := w.packFiles[testPackName(key, 23)]
+	require.True(t, recorded, "the rescan dropped the entry the flush is renaming")
+	// A file of any other kind that is gone by its stat counts nothing.
+	vanished := filepath.Join(w.objectPacks, "pack-1234.pack")
+	require.NoError(t, w.add(vanished, listed(filepath.Base(vanished))))
+	require.EqualValues(t, 0, w.size)
+	require.Equal(t, 0, w.regularPacks)
 }
 
 func TestRestartSweepsOrphanedPackStaging(t *testing.T) {
