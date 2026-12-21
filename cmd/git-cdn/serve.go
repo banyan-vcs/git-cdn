@@ -24,8 +24,7 @@ import (
 	"gitlab.com/banyan-vcs/git-cdn/internal/sshproxy"
 )
 
-// logLevel adapts slog.Level to the pflag Value interface, parsing the
-// same DEBUG/INFO/WARN/ERROR words the flag has always accepted.
+// logLevel adapts slog.Level to the pflag Value interface.
 type logLevel slog.Level
 
 func (l *logLevel) String() string { return slog.Level(*l).String() }

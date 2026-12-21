@@ -7,25 +7,26 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
+
+	"gitlab.com/banyan-vcs/git-cdn/internal/cgroup"
 )
 
 type statusPayload struct {
-	Status            string  `json:"status"`
-	Version           string  `json:"version"`
-	Mode              string  `json:"mode"`
-	Listen            string  `json:"listen"`
-	UptimeSeconds     float64 `json:"uptime_seconds"`
-	ActiveRequests    int     `json:"active_requests"`
-	ActiveSSHSessions int     `json:"active_ssh_sessions"`
-	Cache             struct {
+	Status        string  `json:"status"`
+	Version       string  `json:"version"`
+	Mode          string  `json:"mode"`
+	Listen        string  `json:"listen"`
+	UptimeSeconds float64 `json:"uptime_seconds"`
+	inFlight
+	Cache struct {
 		Entries       int   `json:"entries"`
 		Bytes         int64 `json:"bytes"`
 		MaxBytes      int64 `json:"max_bytes"`
 		ReservedBytes int64 `json:"reserved_bytes"`
 	} `json:"cache"`
-	Cgroup           isolationPayload `json:"cgroup"`
-	DiskFreeBytes    *int64           `json:"disk_free_bytes"`
-	MinFreeDiskBytes int64            `json:"min_free_disk_bytes"`
+	Cgroup           cgroup.Status `json:"cgroup"`
+	DiskFreeBytes    *int64        `json:"disk_free_bytes"`
+	MinFreeDiskBytes int64         `json:"min_free_disk_bytes"`
 	Totals           struct {
 		LocalRequests        uint64 `json:"local_requests"`
 		PassthroughRequests  uint64 `json:"passthrough_requests"`
@@ -35,19 +36,9 @@ type statusPayload struct {
 	} `json:"totals"`
 }
 
-type isolationPayload struct {
-	Enabled     bool   `json:"enabled"`
-	Parent      string `json:"parent"`
-	Buckets     int    `json:"buckets"`
-	Placement   string `json:"placement"`
-	MemoryBytes int64  `json:"memory_bytes"`
-	CPUQuotaUS  int64  `json:"cpu_quota_us"`
-	MemoryKills uint64 `json:"memory_kills"`
-}
-
 // isolationLine describes the control groups of the Git processes: where
 // they are, what bounds each repository and how processes reach theirs.
-func isolationLine(c isolationPayload) string {
+func isolationLine(c cgroup.Status) string {
 	if !c.Enabled {
 		return "git       not confined to control groups"
 	}
@@ -59,10 +50,9 @@ func isolationLine(c isolationPayload) string {
 	if c.CPUQuotaUS > 0 {
 		bounds = append(bounds, strconv.FormatFloat(float64(c.CPUQuotaUS)/100000, 'g', -1, 64)+" CPU cores")
 	}
-	switch {
-	case len(bounds) > 0:
+	if len(bounds) > 0 {
 		line += ", " + strings.Join(bounds, " and ") + " per group"
-	default:
+	} else {
 		line += ", no limits"
 	}
 	if c.MemoryKills > 0 {

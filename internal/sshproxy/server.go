@@ -404,8 +404,7 @@ func (s *Server) handle(conn net.Conn) {
 	clock.ready.Store(true)
 	clock.extend()
 	gotExec := make(chan struct{})
-	var markExec sync.Once
-	onExec := func() { markExec.Do(func() { close(gotExec) }) }
+	onExec := sync.OnceFunc(func() { close(gotExec) })
 	grace := currentPreExecGrace()
 	go func() {
 		timer := time.NewTimer(grace)

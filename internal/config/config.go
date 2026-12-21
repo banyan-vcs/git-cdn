@@ -282,8 +282,6 @@ func (c *Config) validateLimits() error {
 	if c.MemoryLimitBytes < 0 {
 		return fmt.Errorf("memory_limit_bytes must not be negative")
 	}
-	// Zero leaves the volume unjudged; a negative floor is a configuration
-	// error rather than a silent clamp.
 	if c.MinFreeDiskBytes < 0 {
 		return fmt.Errorf("min_free_disk_bytes must not be negative")
 	}

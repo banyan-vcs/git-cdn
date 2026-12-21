@@ -187,10 +187,7 @@ func ownCgroup() (mount, own string, err error) {
 	}
 	for line := range strings.Lines(string(data)) {
 		// Each line keeps its terminating newline.
-		if path, ok := strings.CutSuffix(line, "\n"); ok {
-			line = path
-		}
-		if path, ok := strings.CutPrefix(line, "0::"); ok {
+		if path, ok := strings.CutPrefix(strings.TrimSuffix(line, "\n"), "0::"); ok {
 			return mount, path, nil
 		}
 	}

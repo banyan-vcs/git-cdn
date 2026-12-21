@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"io"
 	"strconv"
+
+	"gitlab.com/banyan-vcs/git-cdn/internal/protocol"
 )
 
 type packet struct {
@@ -24,7 +26,7 @@ func readPacket(r io.Reader) (packet, error) {
 	if n <= 2 {
 		return packet{raw: header, control: int(n)}, nil
 	}
-	if n < 4 || n > 65520 {
+	if n < 4 || n > protocol.MaxPacketSize {
 		return packet{}, fmt.Errorf("invalid Git packet length")
 	}
 	data := make([]byte, int(n)-4)
