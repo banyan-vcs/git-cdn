@@ -118,7 +118,7 @@ func (s *Server) warmResponse(ctx context.Context, scope string, key []byte, sto
 		return fallback
 	}
 	broadcast := responseKey(scope, key)
-	sub := s.fanouts.join(broadcast, stored.Name(), stored, func() {
+	sub := s.fanouts.join(broadcast, stored, func() {
 		s.fanoutDetached.Add(1)
 		s.logger.Debug("response broadcast backpressure", "cache_key", scope, "reason", "subscriber_queue_full")
 	})

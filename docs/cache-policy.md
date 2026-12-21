@@ -93,9 +93,11 @@ slices by sendfile under the write idle timeout. Over TLS and SSH, where the
 connection cannot take the file, warm hits share one read of the entry
 through a bounded in-memory broadcast whose block buffers come from a
 pooled free list (drained by the collector under memory pressure) and whose
-slow consumers fall back to their own file reads. The broadcast's block pool
-follows the configured request and SSH concurrency, so raising them does
-not leave a fast stream waiting on a slow reader's slots.
+slow consumers fall back to their own reads of the entry's open file, so
+the flush renaming it or pruning removing it does not cut them off. The
+broadcast's block pool follows the configured request and SSH concurrency,
+so raising them does not leave a fast stream waiting on a slow reader's
+slots.
 
 A stored entry serves at once, but under the staging suffix until a
 background flush has synced its data and renamed it into place: the node

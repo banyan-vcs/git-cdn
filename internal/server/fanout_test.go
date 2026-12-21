@@ -207,3 +207,38 @@ func TestPlainListenerSendsSmallStoredResponses(t *testing.T) {
 		require.Equal(t, reference, bodyDigest(t, postFetch(t, h.URL, "/gitlab/Group/Repo.git/git-upload-pack", body, testAuthorization, nil)))
 	}
 }
+
+// A subscriber that fell behind finishes from the stored entry itself,
+// through the file the pump holds and not through its name: moments after
+// an entry is stored the flush renames it, and pruning can remove it while
+// readers are still attached.
+func TestDetachedSubscriberOutlivesTheEntryName(t *testing.T) {
+	dir := t.TempDir()
+	staging := filepath.Join(dir, "entry.staging")
+	payload := make([]byte, 5*fanoutBlockSize)
+	for i := range payload {
+		payload[i] = byte(i * 7)
+	}
+	require.NoError(t, os.WriteFile(staging, payload, 0600))
+	var r fanoutRegistry
+	r.init(8)
+	t.Cleanup(r.close)
+	entry := openEntry(t, staging)
+	sub := r.join("entry", entry, nil)
+	require.NotNil(t, sub)
+	t.Cleanup(func() { _ = sub.Close() })
+	// Reading nothing detaches the subscriber: its queue takes two blocks.
+	require.Eventually(t, sub.detached.Load, 5*time.Second, time.Millisecond, "subscriber was never detached")
+	require.NoError(t, os.Rename(staging, filepath.Join(dir, "entry")))
+	require.NoError(t, os.Remove(filepath.Join(dir, "entry")))
+	got, err := io.ReadAll(sub)
+	require.NoError(t, err)
+	require.Equal(t, payload, got, "detached subscriber did not receive the whole entry")
+	// The entry closes with its last reader, not with the pump.
+	r.close()
+	_, err = entry.ReadAt(make([]byte, 1), 0)
+	require.NoError(t, err, "entry closed under a reader still attached")
+	require.NoError(t, sub.Close())
+	_, err = entry.ReadAt(make([]byte, 1), 0)
+	require.ErrorIs(t, err, os.ErrClosed, "entry stayed open after its last reader left")
+}

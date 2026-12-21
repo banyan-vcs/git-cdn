@@ -1,7 +1,6 @@
 package server
 
 import (
-	"io"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -18,6 +17,11 @@ import (
 // subscriber whose bounded queue is full detaches and finishes by reading the
 // stored file itself from its own offset, which also keeps detached transfers
 // correct when the pump ends first.
+//
+// The entry's open file is the one every reader shares, by position: a
+// detached subscriber never opens the entry by name, which the flush
+// renames moments after the entry is stored and pruning removes while
+// readers are attached. The file closes with its last user.
 const (
 	fanoutBlockSize  = 64 << 10
 	fanoutQueueDepth = 2
@@ -48,8 +52,9 @@ func (r *fanoutRegistry) init(streams int) {
 }
 
 // close stops every pump and waits for them. Subscribers are detached, not
-// aborted: their responses continue from their own file reads, so closing
-// the server never truncates an in-flight transfer that can serve itself.
+// aborted: their responses continue from their own reads of the open entry,
+// so closing the server never truncates an in-flight transfer that can
+// serve itself.
 func (r *fanoutRegistry) close() {
 	r.mu.Lock()
 	if r.shutdown == nil || r.isShutdown() {
@@ -99,17 +104,19 @@ func (r *fanoutRegistry) recycle(buf []byte) {
 type fanout struct {
 	reg    *fanoutRegistry
 	key    string
-	path   string
 	file   *os.File
 	mu     sync.Mutex
 	subs   map[*fanoutSub]struct{}
 	sent   int64 // bytes already broadcast; subscribers may only join at zero
 	stop   bool
 	detach func() // counts backpressure detaches (Server metric)
+	// users counts the pump and the subscribers attached; the last to leave
+	// closes the file.
+	users int32
 }
 
 // fanoutSub is one response's subscription. blocks, detached and closed are
-// touched by the pump; cur, off, delivered and fb belong to the reader
+// touched by the pump; cur, off and delivered belong to the reader
 // goroutine alone.
 type fanoutSub struct {
 	f        *fanout
@@ -123,8 +130,6 @@ type fanoutSub struct {
 	// the queued blocks, which start exactly at that position.
 	prefix    int64
 	delivered int64
-	fb        *os.File
-	fbAt      int64
 }
 
 // join returns a subscription that replays the stored entry identified by
@@ -133,7 +138,7 @@ type fanoutSub struct {
 // file reads and continues with the broadcast blocks from that position.
 // file is the caller's open entry: it becomes the pump's source when a
 // fanout is created, and is closed here when an existing fanout is joined.
-func (r *fanoutRegistry) join(key, path string, file *os.File, detach func()) *fanoutSub {
+func (r *fanoutRegistry) join(key string, file *os.File, detach func()) *fanoutSub {
 	r.mu.Lock()
 	if r.isShutdown() {
 		r.mu.Unlock()
@@ -147,7 +152,7 @@ func (r *fanoutRegistry) join(key, path string, file *os.File, detach func()) *f
 		}
 		return nil
 	}
-	f := &fanout{reg: r, key: key, path: path, file: file, subs: make(map[*fanoutSub]struct{}), detach: detach}
+	f := &fanout{reg: r, key: key, file: file, subs: make(map[*fanoutSub]struct{}), detach: detach, users: 1}
 	r.active[key] = f
 	r.mu.Unlock()
 	// Attach the creator before the pump can deliver or finish, so the
@@ -165,15 +170,26 @@ func (f *fanout) attach() *fanoutSub {
 		f.mu.Unlock()
 		return nil
 	}
+	// Taken under the lock that finish sets stop under, so the pump cannot
+	// close the file between this subscriber's arrival and its count.
+	atomic.AddInt32(&f.users, 1)
 	sub.prefix = f.sent
 	f.subs[sub] = struct{}{}
 	f.mu.Unlock()
 	return sub
 }
 
+// release counts a user of the entry off; the last one closes it.
+func (f *fanout) release() {
+	if atomic.AddInt32(&f.users, -1) == 0 {
+		_ = f.file.Close()
+	}
+}
+
 func (f *fanout) pump() {
 	defer f.reg.workers.Done()
 	defer f.finish()
+	var position int64
 	for {
 		if f.reg.isShutdown() {
 			return
@@ -188,8 +204,11 @@ func (f *fanout) pump() {
 		if buf == nil {
 			return
 		}
-		n, err := f.file.Read(buf)
+		// By position, like the detached subscribers: nobody who shares
+		// the file depends on its offset.
+		n, err := f.file.ReadAt(buf, position)
 		if n > 0 {
+			position += int64(n)
 			// Ownership of the pooled buffer moves to the block.
 			f.deliver(buf[:n])
 		} else {
@@ -254,13 +273,12 @@ func (s *fanoutSub) offer(block *fanoutBlock) bool {
 	}
 }
 
-// finish ends the broadcast: every subscriber is detached to its own file
-// reads and the entry is removed from the registry so the next request for
-// the same key starts a fresh pump. A nil sentinel wakes subscribers parked
-// waiting for the next block; their queue is empty by definition, so the
-// non-blocking send always lands.
+// finish ends the broadcast: every subscriber is detached to its own reads
+// of the entry and the fanout is removed from the registry so the next
+// request for the same key starts a fresh pump. A nil sentinel wakes
+// subscribers parked waiting for the next block; their queue is empty by
+// definition, so the non-blocking send always lands.
 func (f *fanout) finish() {
-	_ = f.file.Close()
 	f.mu.Lock()
 	f.stop = true
 	for sub := range f.subs {
@@ -276,11 +294,12 @@ func (f *fanout) finish() {
 		delete(f.reg.active, f.key)
 	}
 	f.reg.mu.Unlock()
+	f.release()
 }
 
 // Read serves the subscriber from its current block, queued blocks, or —
-// before the attach position or once detached — from the stored file at
-// its delivered offset. A nil block is only a wakeup: the subscriber
+// before the attach position or once detached — from the entry at its
+// delivered offset. A nil block is only a wakeup: the subscriber
 // re-evaluates its detached state.
 func (s *fanoutSub) Read(p []byte) (int, error) {
 	if s.cur == nil && s.delivered < s.prefix {
@@ -289,12 +308,7 @@ func (s *fanoutSub) Read(p []byte) (int, error) {
 		if remaining := s.prefix - s.delivered; int64(len(p)) > remaining {
 			p = p[:remaining]
 		}
-		n, err := s.readFallback(p)
-		if s.delivered >= s.prefix && s.fb != nil {
-			_ = s.fb.Close()
-			s.fb = nil
-		}
-		return n, err
+		return s.readFallback(p)
 	}
 	if s.cur == nil && !s.detached.Load() {
 		block := <-s.blocks
@@ -318,38 +332,26 @@ func (s *fanoutSub) Read(p []byte) (int, error) {
 	return 0, nil
 }
 
+// readFallback serves p from the entry at the subscriber's delivered offset.
+// The read is positional, so it leaves the pump's and every other
+// subscriber's offset alone; at the entry's end it answers io.EOF, with the
+// last bytes in the same call.
 func (s *fanoutSub) readFallback(p []byte) (int, error) {
-	if s.fb == nil {
-		file, err := os.Open(s.f.path)
-		if err != nil {
-			return 0, err
-		}
-		if _, err := file.Seek(s.delivered, io.SeekStart); err != nil {
-			_ = file.Close()
-			return 0, err
-		}
-		s.fb = file
-		s.fbAt = s.delivered
-	} else if s.fbAt != s.delivered {
-		// A fallback handle opened for the prefix phase sits at the attach
-		// position; re-sync it to the bytes the subscriber has served.
-		if _, err := s.fb.Seek(s.delivered, io.SeekStart); err != nil {
-			return 0, err
-		}
-		s.fbAt = s.delivered
-	}
-	n, err := s.fb.Read(p)
+	n, err := s.f.file.ReadAt(p, s.delivered)
 	s.delivered += int64(n)
-	s.fbAt = s.delivered
 	return n, err
 }
 
 // Close releases the subscription: queued and current blocks return their
-// references, the subscriber unregisters, and a fallback file closes. It
-// runs after the response finished reading, so no Read is in flight.
+// references, the subscriber unregisters, and the entry loses one reader.
+// It runs after the response finished reading, so no Read is in flight.
 func (s *fanoutSub) Close() error {
 	f := s.f
 	f.mu.Lock()
+	if s.closed {
+		f.mu.Unlock()
+		return nil
+	}
 	s.closed = true
 	delete(f.subs, s)
 	for s.blocks != nil {
@@ -367,11 +369,7 @@ func (s *fanoutSub) Close() error {
 		s.cur.release()
 		s.cur = nil
 	}
-	if s.fb != nil {
-		err := s.fb.Close()
-		s.fb = nil
-		return err
-	}
+	f.release()
 	return nil
 }
 
