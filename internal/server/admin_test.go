@@ -63,9 +63,11 @@ func TestAdminStatusAndScopesReportLiveState(t *testing.T) {
 	t.Cleanup(admin.Close)
 
 	// One local fetch seeds a scope so the reported numbers are not all zero.
+	// The first fetch of a repository is relayed, and the cache fills behind it.
 	r := postFetch(t, h.URL, "/gitlab/Group/Repo.git/git-upload-pack", fetchBody(f.tip), testAuthorization, nil)
 	require.EqualValues(t, "MISS", r.Header.Get("X-GitCDN-Cache-Status"))
 	responseBody(t, r)
+	require.Eventually(t, func() bool { return s.hydrated.Load() == 1 }, 10*time.Second, 10*time.Millisecond)
 
 	status, body := adminJSON(t, http.MethodGet, admin.URL+"/status")
 	require.EqualValues(t, http.StatusOK, status)
@@ -347,6 +349,7 @@ func TestReloadRefusedByCapacityChangesNothing(t *testing.T) {
 	t.Cleanup(h.Close)
 	// One fetch caches the repository; a lease keeps its scope in use.
 	responseBody(t, postFetch(t, h.URL, "/gitlab/Group/Repo.git/git-upload-pack", fetchBody(f.tip), testAuthorization, nil))
+	require.Eventually(t, func() bool { return s.hydrated.Load() == 1 }, 10*time.Second, 10*time.Millisecond)
 	scopes := s.store.Scopes()
 	require.Len(t, scopes, 1)
 	busy, err := s.store.Acquire(context.Background(), scopes[0].Scope)

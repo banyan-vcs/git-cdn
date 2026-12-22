@@ -141,7 +141,7 @@ func TestYAMLConfiguredSingleSiteAuthentication(t *testing.T) {
 		responseBody(t, r)
 	}
 	require.EqualValues(t, 2, f.probes.Load(), "single-site aliases skipped authorization or did not share cache")
-	require.EqualValues(t, 1, s.hydrated.Load(), "single-site aliases skipped authorization or did not share cache")
+	awaitHydrations(t, s, 1)
 	f.denied.Store(true)
 	r := postFetch(t, h.URL, "/Group/Repo/git-upload-pack", fetchBody(f.tip), testAuthorization, nil)
 	require.EqualValues(t, 401, r.StatusCode, "single-site mode served revoked credentials")
@@ -157,7 +157,7 @@ func TestYAMLConfiguredMultiSiteIsolation(t *testing.T) {
 		require.EqualValues(t, "MISS", r.Header.Get("X-GitCDN-Cache-Status"), "different sites shared cached objects")
 		responseBody(t, r)
 	}
-	require.EqualValues(t, 2, s.hydrated.Load(), "multi-site requests used the wrong origin")
+	awaitHydrations(t, s, 2)
 	require.EqualValues(t, 1, first.probes.Load(), "multi-site requests used the wrong origin")
 	require.EqualValues(t, 1, second.probes.Load(), "multi-site requests used the wrong origin")
 	first.denied.Store(true)

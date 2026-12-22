@@ -41,5 +41,5 @@ func TestFetchesPassThroughBelowTheDiskFloor(t *testing.T) {
 	r := postFetch(t, h.URL, "/gitlab/Group/Repo.git/git-upload-pack", body, testAuthorization, nil)
 	responseBody(t, r)
 	require.EqualValues(t, "MISS", r.Header.Get("X-GitCDN-Cache-Status"))
-	require.EqualValues(t, 1, s.hydrated.Load(), "the fetch after the floor was lifted did not hydrate")
+	awaitHydrations(t, s, 1)
 }

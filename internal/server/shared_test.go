@@ -40,7 +40,7 @@ func TestSharedFullFetchReconcilesRefsInBackground(t *testing.T) {
 	f := newFixture(t)
 	s, h := newCDN(t, f, nil)
 	responseBody(t, postFetch(t, h.URL, "/gitlab/Group/Repo.git/git-upload-pack", fetchBody(f.tip), testAuthorization, nil))
-	require.EqualValues(t, 1, s.hydrated.Load())
+	awaitHydrations(t, s, 1)
 	// A tag pointing at an already-cached commit changes the snapshot
 	// without requiring new objects: the shared path must still regenerate
 	// (the pack key follows the snapshot) instead of reusing the old entry.

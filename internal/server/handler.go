@@ -217,12 +217,22 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.proxy(w, r, rt, "unadvertised-oid")
 		return
 	}
-	file, status, packHit, err := s.prepare(r, rt, fetch, snapshot, data)
+	file, status, packHit, streamed, err := s.prepare(w, r, rt, fetch, snapshot, data, authCacheStatus)
+	if errors.Is(err, errStreamAborted) {
+		// The stream took the response and the lease; this ends the
+		// connection the way a passthrough that broke off does.
+		panic(http.ErrAbortHandler)
+	}
 	if err != nil {
 		if r.Context().Err() == nil {
 			logging.Logger(r.Context(), s.logger).LogAttrs(r.Context(), slog.LevelDebug, "local response generation failed; falling back to upstream", logging.ErrorAttrs(err)...)
 			s.proxy(w, r, rt, "local-unavailable")
 		}
+		return
+	}
+	if streamed {
+		// The first fetch of the repository was answered with the origin's
+		// pack while Git indexed it for the cache.
 		return
 	}
 	defer file.Close()

@@ -212,11 +212,18 @@ func TestHydrationFailureBacksOff(t *testing.T) {
 	f := newFixture(t)
 	_, h, output := capturingCDN(t, f, func(c *config.Config) { c.MaxCacheBytes = 1; c.MaxPackCacheBytes = -1 })
 	body := fetchBody(f.tip)
-	for range 3 {
+	for i := range 3 {
 		r := postFetch(t, h.URL, "/gitlab/Group/Repo.git/git-upload-pack", body, testAuthorization, nil)
-		require.EqualValues(t, "BYPASS", r.Header.Get("X-GitCDN-Cache-Status"))
+		// The first fetch is the origin's pack relayed, whatever the cache
+		// can hold; the cache that could not take it backs off from here.
+		status := "BYPASS"
+		if i == 0 {
+			status = "MISS"
+		}
+		require.EqualValues(t, status, r.Header.Get("X-GitCDN-Cache-Status"))
 		require.Contains(t, string(responseBody(t, r)), "packfile\n")
 	}
+	require.Eventually(t, func() bool { return countEvents(loggedEvents(output), "cache hydration failed") == 1 }, 10*time.Second, 10*time.Millisecond)
 	events := loggedEvents(output)
 	require.Equal(t, 1, countEvents(events, "cache hydration failed"), "a failed hydration was attempted again")
 	require.Equal(t, 2, countEvents(events, "local fetch preparation deferred"), "requests inside the backoff were not deferred")
@@ -228,6 +235,12 @@ func TestOversizedResponseIsNotRegeneratedPerRequest(t *testing.T) {
 	f := newFixture(t)
 	s, h, output := capturingCDN(t, f, func(c *config.Config) { c.MaxResponseBytes = 16 })
 	body := fetchBody(f.tip)
+	// The first fetch is relayed and fills the cache; the copy kept for
+	// reuse is not, and neither is anything generated afterwards.
+	first := postFetch(t, h.URL, "/gitlab/Group/Repo.git/git-upload-pack", body, testAuthorization, nil)
+	require.EqualValues(t, "MISS", first.Header.Get("X-GitCDN-Cache-Status"))
+	require.Equal(t, 1, bytes.Count(responseBody(t, first), []byte("packfile\n")))
+	require.Eventually(t, func() bool { return s.hydrated.Load() == 1 }, 10*time.Second, 10*time.Millisecond)
 	for range 3 {
 		r := postFetch(t, h.URL, "/gitlab/Group/Repo.git/git-upload-pack", body, testAuthorization, nil)
 		require.EqualValues(t, "BYPASS", r.Header.Get("X-GitCDN-Cache-Status"))
@@ -236,7 +249,7 @@ func TestOversizedResponseIsNotRegeneratedPerRequest(t *testing.T) {
 	events := loggedEvents(output)
 	require.Equal(t, 1, countEvents(events, "local pack generation failed"), "an impossible response was generated again")
 	require.Equal(t, 2, countEvents(events, "local fetch preparation deferred"))
-	require.Zero(t, s.local.Load())
+	require.EqualValues(t, 1, s.local.Load())
 }
 
 // The agent line names the client's Git version and never changes the

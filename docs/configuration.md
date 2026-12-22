@@ -88,7 +88,7 @@ site prefix in multi-site mode.
 | `allow_shared_credential_host` | `false` | Lets upstreams share one CDN hostname instead of a distinct `credential_host` each |
 | `max_request_bytes` | 8 MiB | Compressed and decompressed v2 upload-pack POST limit |
 | `max_refs_bytes` | 16 MiB | Internal ls-refs response limit; a larger advertisement sends the fetch upstream |
-| `max_response_bytes` | 1 GiB | Local response spool limit; a larger response passes through and is not attempted again until its backoff passes |
+| `max_response_bytes` | 1 GiB | Local response spool limit; a larger response passes through and is not attempted again until its backoff passes. The first full fetch of a repository is relayed, not generated, and is not bounded by it |
 | `max_concurrent_git` | 4 | Native Git process concurrency; a hydration fetch, an index-pack and the rewrites of maintenance take all but one slot, so the commands a request waits on do not queue behind a full set of them |
 | `max_concurrent_requests` | 64 | Active Git requests, held through parsing, passthrough and response transfer |
 | `max_requests_per_second` | 256 | Instance-wide rate, with an initial burst of the same size; requests over it queue for up to five seconds, four bursts at most |
@@ -97,7 +97,7 @@ site prefix in multi-site mode.
 | `min_free_disk_bytes` | 0 (off) | Free space the cache volume must keep; below it the node stops hydrating, storing response packs and rewriting packs, and passes requests upstream until space returns |
 | `write_idle_timeout` | 30s | Deadline for each write/flush — each 64 KiB slice of a stored pack that the connection sends itself included — and for each read of a request body; progressing transfers refresh it |
 | `request_timeout` | 10m | Total Git request deadline over HTTP, including input, origin access and transfer. Over SSH it is the time without traffic or local work |
-| `fetch_timeout` | 2m | Deadline for each hydration operation; a hydration that fails or runs out of time backs the repository off before the next attempt |
+| `fetch_timeout` | 2m | Deadline for each hydration operation; a hydration that fails or runs out of time backs the repository off before the next attempt. A relayed first fetch gives the origin the same time to start answering; the transfer that follows is under `request_timeout` |
 | `git_timeout` | 5m | Total local deadline, including queueing, validation, hydration, and packing |
 | `upstream_timeout` | 30s | Deadline for the live ref probe. Above 30s it also lengthens the wait for an origin's response headers; below, that wait stays 30s |
 | `auth_probe_cache_ttl` | 0s (disabled) | Lifetime for reusing a successful authorization probe; see [Authorization probes](#authorization-probes) |

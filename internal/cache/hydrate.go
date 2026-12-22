@@ -215,134 +215,250 @@ func (l *Lease) Ensure(ctx context.Context, origin string, headers [][2]string, 
 	})
 }
 
-func (l *Lease) EnsureWith(ctx context.Context, roots []string, source HydrateSource) (hit bool, err error) {
-	// The hydration source runs under this context too, so the Git
-	// processes of a source the service did not write are confined as well.
-	ctx = l.scope(ctx)
-	started := time.Now()
-	phase := "scope"
+// Hydration is one attempt to fetch into a scope the objects its roots
+// need: the staging repository the fetch lands in, what the verification
+// walk may leave out, and the record of how the attempt went.
+type Hydration struct {
+	lease   *Lease
+	started time.Time
+	phase   string
 	// attempted marks that the fetch itself ran (and failed); a request
 	// whose deadline ran out before that says nothing about the scope.
-	attempted := false
+	attempted bool
+	stage     string
+	open      bool
+	verified  []string
+	exists    bool
+}
+
+// BeginHydration reports whether every object reachable from roots is
+// cached, in which case there is nothing to fetch. Otherwise it makes the
+// checks that keep a failing or a full scope from fetching, and opens the
+// staging repository the fetch lands in: Ingest runs the fetch, and
+// DropHydration gives the attempt up. The two steps are apart so that a
+// caller delivering the pack its own way — the service answers a cold
+// request with the origin's pack while Git indexes it — decides between
+// them once it knows there is something to fetch. The caller holds the
+// scope's exclusive gate throughout.
+func (l *Lease) BeginHydration(ctx context.Context, roots []string) (hit bool, h *Hydration, err error) {
+	ctx = l.scope(ctx)
+	h = &Hydration{lease: l, started: time.Now(), phase: "scope"}
+	// A hydration that goes on to Ingest is recorded there, where it ends.
 	defer func() {
-		attrs := []slog.Attr{slog.String("cache_key", l.entry.key), slog.String("phase", phase), slog.Int("root_count", len(roots)),
-			slog.Int64("duration_ms", time.Since(started).Milliseconds())}
-		switch {
-		case err == nil:
-			if hit {
-				logging.Logger(ctx, l.store.Git.Logger()).LogAttrs(ctx, slog.LevelDebug, "cache objects reused", attrs...)
-			} else {
-				l.store.hydrationDuration.Observe(time.Since(started))
-				logging.Logger(ctx, l.store.Git.Logger()).LogAttrs(ctx, slog.LevelInfo, "cache objects hydrated", attrs...)
-			}
-		case errors.Is(err, ErrHydrationBackoff):
-			attrs = append(attrs, slog.Int64("backoff_ms", l.store.hydrationWait(l.entry.key).Milliseconds()))
-			logging.Logger(ctx, l.store.Git.Logger()).LogAttrs(ctx, slog.LevelDebug, "cache hydration deferred by backoff", attrs...)
-		case errors.Is(err, ErrDiskLow):
-			logging.Logger(ctx, l.store.Git.Logger()).LogAttrs(ctx, slog.LevelDebug, "cache hydration deferred below the disk floor", attrs...)
-		default:
-			if err == ErrCapacity {
-				attrs = append(attrs, slog.String("reason", "capacity_unavailable"))
-			}
-			// A canceled caller left or the service is stopping; that says
-			// nothing about the scope. Anything else does: a fetch that ran
-			// out of time, a local failure before it.
-			if !errors.Is(err, context.Canceled) && (attempted || !errors.Is(err, context.DeadlineExceeded)) {
-				attrs = append(attrs, slog.Int64("backoff_ms", l.store.hydrationFailed(l.entry.key).Milliseconds()))
-			}
-			logging.Failure(ctx, l.store.Git.Logger(), "cache hydration failed", err, attrs...)
+		if err != nil || hit {
+			l.DropHydration(h)
+			h.end(ctx, roots, hit, err)
 		}
 	}()
-	g := l.store.Git
 	if err = l.store.ensureScope(l.entry.key); err != nil {
-		return false, err
+		return false, h, err
 	}
 	_, existsErr := os.Stat(filepath.Join(l.Dir, "HEAD"))
-	exists := existsErr == nil
-	phase = "check_objects"
-	if exists && l.complete(ctx, roots, false) {
-		return true, nil
+	h.exists = existsErr == nil
+	h.phase = "check_objects"
+	if h.exists && l.complete(ctx, roots, false) {
+		return true, h, nil
 	}
 	// Roots that are missing are not fetched while the scope backs off from
 	// its last failed hydration: the attempt costs a full fetch_timeout
 	// under the exclusive gate, and repeating it per request is what the
 	// storm does.
 	if l.store.hydrationBlocked(l.entry.key) {
-		phase = "backoff"
-		return false, ErrHydrationBackoff
+		h.phase = "backoff"
+		return false, h, ErrHydrationBackoff
 	}
 	// A fetch lands a new pack on the volume. Below its floor that is left
 	// undone, and like a backoff this is no failure of the scope.
 	if l.store.diskLow() {
-		phase = "disk_floor"
-		return false, ErrDiskLow
+		h.phase = "disk_floor"
+		return false, h, ErrDiskLow
 	}
-	phase = "initialize_staging"
-	stage, err := os.MkdirTemp(l.store.Tmp, "hydrate-")
-	if err != nil {
-		return false, err
+	h.phase = "initialize_staging"
+	if h.stage, err = os.MkdirTemp(l.store.Tmp, "hydrate-"); err != nil {
+		return false, h, err
 	}
-	defer os.RemoveAll(stage)
-	if err := g.InitBare(ctx, stage); err != nil {
-		return false, err
+	h.open = true
+	if err = l.store.Git.InitBare(ctx, h.stage); err != nil {
+		return false, h, err
 	}
-	if !exists {
-		if err := atomicFile(stage, gcFile, []byte(fmt.Sprintf("%d\n", time.Now().Unix()))); err != nil {
-			return false, err
-		}
+	if !h.exists {
+		err = atomicFile(h.stage, gcFile, []byte(fmt.Sprintf("%d\n", time.Now().Unix())))
 	}
-	// Use previous roots for negotiation only if their dependency graph is
-	// intact. A walk that found it intact also names what the later walks
-	// may leave out: the closures of every ref.
-	phase = "negotiate"
-	var verified []string
-	if exists && l.complete(ctx, nil, true) {
-		objects := filepath.Join(l.Dir, "objects")
-		if err := os.WriteFile(filepath.Join(stage, "objects", "info", "alternates"), []byte(objects+"\n"), 0600); err != nil {
-			return false, err
-		}
-		refs, err := g.Output(ctx, l.Dir, "", "for-each-ref", "--format=%(refname) %(objectname)")
-		if err != nil {
-			return false, err
-		}
-		var updates strings.Builder
-		for _, line := range strings.Split(strings.TrimSpace(string(refs)), "\n") {
-			if line == "" {
-				continue
-			}
-			name, oid, found := strings.Cut(line, " ")
-			if !found {
-				return false, fmt.Errorf("invalid cached ref")
-			}
-			verified = append(verified, oid)
-			if strings.HasPrefix(name, "refs/cache/roots/") {
-				fmt.Fprintf(&updates, "update %s %s\n", name, oid)
-			}
-		}
-		if updates.Len() > 0 {
-			if err := g.Run(ctx, stage, strings.NewReader(updates.String()), io.Discard, nil, "update-ref", "--stdin"); err != nil {
-				return false, err
-			}
-		}
-	}
-	phase = "fetch_objects"
-	logging.Logger(ctx, g.Logger()).InfoContext(ctx, "cache hydration started", "cache_key", l.entry.key, "root_count", len(roots))
-	attempted = true
-	if err := l.runBounded(ctx, stage, func(ctx context.Context) error { return source(ctx, stage, roots) }); err != nil {
-		return false, err
-	}
-	phase = "verify_objects"
-	if err := l.walk(ctx, stage, roots, verified); err != nil {
-		return false, err
-	}
-	phase = "publish_objects"
-	if err := l.publish(ctx, stage, roots, exists, verified); err != nil {
-		return false, err
-	}
-	l.store.mu.Lock()
-	l.entry.hydrateSince++
-	l.entry.writes++
-	l.store.mu.Unlock()
-	l.store.hydrationRecovered(l.entry.key)
-	return false, nil
+	return false, h, err
 }
+
+// Ingest runs source in the hydration's staging repository, verifies that
+// what it brought completes the roots, and publishes it to the scope. It
+// ends the hydration either way: the staging repository goes once it has
+// served. The caller holds the scope's exclusive gate until it returns.
+func (l *Lease) Ingest(ctx context.Context, h *Hydration, roots []string, source HydrateSource) (err error) {
+	ctx = l.scope(ctx)
+	defer func() {
+		l.DropHydration(h)
+		h.end(ctx, roots, false, err)
+	}()
+	// The hydration source runs under this context too, so the Git
+	// processes of a source the service did not write are confined as well.
+	h.Fetching()
+	logging.Logger(ctx, l.store.Git.Logger()).InfoContext(ctx, "cache hydration started", "cache_key", l.entry.key, "root_count", len(roots))
+	if err := l.runBounded(ctx, h.stage, func(ctx context.Context) error { return source(ctx, h.stage, roots) }); err != nil {
+		return err
+	}
+	h.phase = "verify_objects"
+	if err := l.walk(ctx, h.stage, roots, h.verified); err != nil {
+		return err
+	}
+	h.phase = "publish_objects"
+	return l.publish(ctx, h.stage, roots, h.exists, h.verified)
+}
+
+// DropHydration abandons a hydration: its staging repository goes, and
+// nothing of the attempt reaches the scope.
+func (l *Lease) DropHydration(h *Hydration) {
+	if !h.open {
+		return
+	}
+	h.open = false
+	os.RemoveAll(h.stage)
+}
+
+// FailHydration gives a hydration up with the error of a fetch that did not
+// run through Ingest: it counts against the scope as a fetch that failed
+// does, and the next attempt waits for the backoff.
+func (l *Lease) FailHydration(ctx context.Context, h *Hydration, roots []string, err error) error {
+	l.DropHydration(h)
+	h.end(ctx, roots, false, err)
+	return err
+}
+
+// Fresh reports whether the scope held nothing when the hydration began:
+// this is the first fetch into it.
+func (h *Hydration) Fresh() bool { return !h.exists }
+
+// Fetching marks the hydration at its fetch, wherever that runs: Ingest
+// does, and so does a caller fetching its own way before it. A failure
+// from here is a fetch that ran.
+func (h *Hydration) Fetching() {
+	h.phase, h.attempted = "fetch_objects", true
+}
+
+func (h *Hydration) attrs(roots []string) []slog.Attr {
+	return []slog.Attr{slog.String("cache_key", h.lease.entry.key), slog.String("phase", h.phase), slog.Int("root_count", len(roots)),
+		slog.Int64("duration_ms", time.Since(h.started).Milliseconds())}
+}
+
+// end records how a hydration went, from the step that ended it. A canceled
+// caller left or the service is stopping; that says nothing about the scope.
+// Anything else does: a fetch that ran out of time or broke off, a local
+// failure around it, and the scope backs off from the next attempt. The
+// disk floor is no failure either, wherever it stopped the attempt: the
+// volume, not the scope, is what did.
+func (h *Hydration) end(ctx context.Context, roots []string, hit bool, err error) {
+	l := h.lease
+	switch {
+	case err == nil && hit:
+		logging.Logger(ctx, l.store.Git.Logger()).LogAttrs(ctx, slog.LevelDebug, "cache objects reused", h.attrs(roots)...)
+	case errors.Is(err, ErrHydrationBackoff):
+		attrs := append(h.attrs(roots), slog.Int64("backoff_ms", l.store.hydrationWait(l.entry.key).Milliseconds()))
+		logging.Logger(ctx, l.store.Git.Logger()).LogAttrs(ctx, slog.LevelDebug, "cache hydration deferred by backoff", attrs...)
+	case errors.Is(err, ErrDiskLow):
+		logging.Logger(ctx, l.store.Git.Logger()).LogAttrs(ctx, slog.LevelDebug, "cache hydration deferred below the disk floor", h.attrs(roots)...)
+	case err != nil:
+		attrs := h.attrs(roots)
+		if err == ErrCapacity {
+			attrs = append(attrs, slog.String("reason", "capacity_unavailable"))
+		}
+		if !errors.Is(err, context.Canceled) && (h.attempted || !errors.Is(err, context.DeadlineExceeded)) {
+			attrs = append(attrs, slog.Int64("backoff_ms", l.store.hydrationFailed(l.entry.key).Milliseconds()))
+		}
+		logging.Failure(ctx, l.store.Git.Logger(), "cache hydration failed", err, attrs...)
+	default:
+		l.store.hydrationDuration.Observe(time.Since(h.started))
+		logging.Logger(ctx, l.store.Git.Logger()).LogAttrs(ctx, slog.LevelInfo, "cache objects hydrated", h.attrs(roots)...)
+		l.store.mu.Lock()
+		l.entry.hydrateSince++
+		l.entry.writes++
+		l.store.mu.Unlock()
+		l.store.hydrationRecovered(l.entry.key)
+	}
+}
+
+// negotiate lets the fetch leave out what the scope holds: the staging
+// repository sees the scope's objects, and the walk after the fetch may
+// stop where the roots' history meets the closures of the scope's refs.
+// Both hold only when the scope's own dependency graph is intact, which the
+// full walk here finds.
+func (l *Lease) negotiate(ctx context.Context, h *Hydration) error {
+	ctx = l.scope(ctx)
+	if !h.exists || !l.complete(ctx, nil, true) {
+		return nil
+	}
+	objects := filepath.Join(l.Dir, "objects")
+	if err := os.WriteFile(filepath.Join(h.stage, "objects", "info", "alternates"), []byte(objects+"\n"), 0600); err != nil {
+		return err
+	}
+	refs, err := l.store.Git.Output(ctx, l.Dir, "", "for-each-ref", "--format=%(refname) %(objectname)")
+	if err != nil {
+		return err
+	}
+	var updates strings.Builder
+	for _, line := range strings.Split(strings.TrimSpace(string(refs)), "\n") {
+		if line == "" {
+			continue
+		}
+		name, oid, found := strings.Cut(line, " ")
+		if !found {
+			return fmt.Errorf("invalid cached ref")
+		}
+		h.verified = append(h.verified, oid)
+		if strings.HasPrefix(name, "refs/cache/roots/") {
+			fmt.Fprintf(&updates, "update %s %s\n", name, oid)
+		}
+	}
+	if updates.Len() == 0 {
+		return nil
+	}
+	return l.store.Git.Run(ctx, h.stage, strings.NewReader(updates.String()), io.Discard, nil, "update-ref", "--stdin")
+}
+
+func (l *Lease) EnsureWith(ctx context.Context, roots []string, source HydrateSource) (hit bool, err error) {
+	hit, h, err := l.BeginHydration(ctx, roots)
+	if err != nil || hit {
+		return hit, err
+	}
+	h.phase = "negotiate"
+	if err := l.negotiate(ctx, h); err != nil {
+		return false, l.FailHydration(ctx, h, roots, err)
+	}
+	return false, l.Ingest(ctx, h, roots, source)
+}
+
+// Detached runs work after the request that prepared it has answered, in a
+// worker the store's Close joins. The context work gets ends with the store
+// or after timeout, and keeps the values of ctx, among them the request's
+// logger and the Git scope. A store that is closing, or has no Git, takes
+// no work: the answer is false, and the caller keeps what it meant to run.
+func (s *Store) Detached(ctx context.Context, timeout time.Duration, work func(context.Context)) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || s.maintenance == nil {
+		return false
+	}
+	s.workers.Add(1)
+	base, cancel := context.WithTimeout(s.maintenance, timeout)
+	go func() {
+		defer s.workers.Done()
+		defer cancel()
+		work(detached{Context: base, values: ctx})
+	}()
+	return true
+}
+
+// detached is a context whose cancellation and deadline are its own and
+// whose values come from the context the work was started in.
+type detached struct {
+	context.Context
+	values context.Context
+}
+
+func (d detached) Value(key any) any { return d.values.Value(key) }

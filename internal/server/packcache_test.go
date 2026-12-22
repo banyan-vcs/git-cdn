@@ -103,12 +103,15 @@ func TestPackCacheKeepsTheTwoNewestSnapshots(t *testing.T) {
 	}
 
 	require.EqualValues(t, "MISS", fetch())
+	awaitPackStores(t, s, 1)
 	require.Equal(t, 1, entries())
 	push("second")
 	require.EqualValues(t, "MISS", fetch())
+	awaitPackStores(t, s, 2)
 	require.Equal(t, 2, entries(), "the previous snapshot's entry did not stay")
 	push("third")
 	require.EqualValues(t, "MISS", fetch())
+	awaitPackStores(t, s, 3)
 	require.Equal(t, 2, entries(), "the entry behind the last two snapshots stayed")
 	require.EqualValues(t, "HIT", fetch())
 }
@@ -145,7 +148,7 @@ func TestPackCacheRegeneratesTruncatedEntries(t *testing.T) {
 	body := fetchBody(f.tip)
 	r1 := postFetch(t, h.URL, "/gitlab/Group/Repo.git/git-upload-pack", body, testAuthorization, nil)
 	responseBody(t, r1)
-	require.EqualValues(t, 1, s.packStores.Load())
+	awaitPackStores(t, s, 1)
 	awaitPublishedPacks(t, s.store.Root)
 	err := walkStore(s.store.Root, func(path string, d os.DirEntry) error {
 		if d.IsDir() || !strings.Contains(filepath.ToSlash(path), "/packcache/") {
@@ -198,7 +201,7 @@ func TestPackCacheHitSkipsRepositoryGate(t *testing.T) {
 	body := fetchBody(f.tip)
 	r := postFetch(t, h.URL, "/gitlab/Group/Repo.git/git-upload-pack", body, testAuthorization, nil)
 	responseBody(t, r)
-	require.EqualValues(t, 1, s.packStores.Load())
+	awaitPackStores(t, s, 1)
 	identity := f.origin.URL + "/root/Group/Repo.git:sha1"
 	lease, err := s.store.Acquire(context.Background(), s.store.Key(identity))
 	require.NoError(t, err)

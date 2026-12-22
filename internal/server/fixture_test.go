@@ -71,14 +71,17 @@ func testGitEnv(t *testing.T, dir string, extra map[string]string, args ...strin
 }
 
 type fixture struct {
-	work     string
-	repo     string
-	tip      string
-	origin   *httptest.Server
-	denied   atomic.Bool
-	attempts atomic.Int64
-	fetches  atomic.Int64
-	probes   atomic.Int64
+	work   string
+	repo   string
+	tip    string
+	origin *httptest.Server
+	denied atomic.Bool
+	// denyFetches refuses the fetch command alone: the refs probe still
+	// answers, as an origin does whose token lost its read permission.
+	denyFetches atomic.Bool
+	attempts    atomic.Int64
+	fetches     atomic.Int64
+	probes      atomic.Int64
 	// delay holds each authenticated origin request before it is answered,
 	// widening the in-flight window that concurrent tests must overlap
 	// deterministically on slow runners.
@@ -131,6 +134,12 @@ func newFixture(t *testing.T) *fixture {
 			parsed, err := protocol.ParseFetch(body)
 			if err == nil && parsed.Command == "fetch" {
 				f.fetches.Add(1)
+				if f.denyFetches.Load() {
+					w.Header().Set("WWW-Authenticate", `Basic realm="Origin"`)
+					w.WriteHeader(http.StatusUnauthorized)
+					io.WriteString(w, "fetch refused")
+					return
+				}
 			}
 			if err == nil && parsed.Command == "ls-refs" {
 				f.probes.Add(1)
@@ -183,6 +192,23 @@ func (f *fixture) commit(t *testing.T, content string) {
 	testGit(t, f.work, "add", "file.txt")
 	testGit(t, f.work, "commit", "--quiet", "-m", content)
 	f.tip = testGit(t, f.work, "rev-parse", "HEAD")
+}
+
+// awaitHydrations waits for the streams that answered the first fetches of
+// the repositories to have published their packs: the first fetch of a
+// repository is relayed, and the cache fills behind the response.
+func awaitHydrations(t *testing.T, s *Server, count uint64) {
+	t.Helper()
+	require.Eventually(t, func() bool { return s.hydrated.Load() == count }, 15*time.Second, 10*time.Millisecond,
+		"hydrations: %d, wanted %d", s.hydrated.Load(), count)
+}
+
+// awaitPackStores waits for the responses kept for reuse to reach count:
+// one relayed is kept by the worker behind the response.
+func awaitPackStores(t *testing.T, s *Server, count uint64) {
+	t.Helper()
+	require.Eventually(t, func() bool { return s.packStores.Load() == count }, 15*time.Second, 10*time.Millisecond,
+		"responses kept: %d, wanted %d", s.packStores.Load(), count)
 }
 
 func newCDN(t *testing.T, f *fixture, modify func(*config.Config)) (*Server, *httptest.Server) {
