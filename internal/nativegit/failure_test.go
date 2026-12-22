@@ -21,6 +21,7 @@ func TestFailureKindReadsGitsOwnMessages(t *testing.T) {
 		{"reftable stack", "fatal: update_ref failed for ref 'refs/heads/main': cannot lock references\n", FailureRefLocked},
 		{"leftover lock file", "error: unable to create directory for '.git/reftable': File exists.\nfatal: cannot lock references\n", FailureRefLocked},
 		{"files backend", "fatal: cannot lock ref 'refs/heads/main': Unable to create '/private-path/main.lock': File exists.\n", FailureRefLocked},
+		{"bitmap without closure", "warning: Failed to write bitmap index. Packfile doesn't have full closure (object 0123456789 is missing)\nerror: could not write multi-pack bitmap\n", FailureBitmapUnclosed},
 		{"dangling pack", "fatal: pack has \n\nunresolved deltas: 12\nfatal: does not appear to be a git repository\n", FailureOrigin},
 		{"transfer refused", "fatal: Could not read from remote repository.\n\nPlease make sure you have the correct access rights\n", FailureOrigin},
 		{"authentication", "remote: HTTP Basic: Access denied\nfatal: Authentication failed for 'https://example.test/repo.git/'\n", FailureOrigin},

@@ -47,10 +47,12 @@ type entry struct {
 	size        int64
 	accessed    time.Time
 	// regularPacks counts object packs that geometric repack may rewrite
-	// (cruft packs excluded). Writers refresh it from their release rescan,
-	// so the maintenance queue decides from memory instead of a directory
-	// listing under the store mutex.
+	// (cruft packs excluded), and biggestPack is the bytes of the largest of
+	// them. Writers refresh both from their release rescan, so the
+	// maintenance queue decides from memory instead of a directory listing
+	// under the store mutex.
 	regularPacks int
+	biggestPack  int64
 	// hasBitmap says the same rescan found a reachability bitmap in the
 	// pack directory.
 	hasBitmap bool
@@ -446,6 +448,7 @@ func directorySize(path string) (int64, error) {
 type scopeMeasure struct {
 	size         int64 // logical regular-file bytes
 	regularPacks int   // object packs without a cruft .mtimes sidecar
+	biggestPack  int64 // bytes of the largest of them
 	bitmap       bool  // a reachability bitmap among the packs
 	// packFiles names the published response-pack entries, so the writer
 	// that measured the scope can drop index entries whose file is gone.
@@ -465,9 +468,10 @@ func measureScope(path string) (scopeMeasure, error) {
 		}
 		return w.add(p, d)
 	})
-	for pack := range w.packs {
-		if !w.cruft[pack] {
+	for prefix, bytes := range w.packs {
+		if !w.cruft[prefix] {
 			w.regularPacks++
+			w.biggestPack = max(w.biggestPack, bytes)
 		}
 	}
 	return w.scopeMeasure, err
@@ -477,7 +481,8 @@ func measureScope(path string) (scopeMeasure, error) {
 type scopeWalker struct {
 	scopeMeasure
 	packCache, objectPacks string
-	packs, cruft           map[string]bool
+	packs                  map[string]int64 // object packs by path without the suffix, and their bytes
+	cruft                  map[string]bool
 }
 
 // add accounts one entry of the walk.
@@ -514,9 +519,9 @@ func (w *scopeWalker) add(p string, d fs.DirEntry) error {
 		switch filepath.Ext(p) {
 		case ".pack":
 			if w.packs == nil {
-				w.packs = make(map[string]bool)
+				w.packs = make(map[string]int64)
 			}
-			w.packs[strings.TrimSuffix(p, ".pack")] = true
+			w.packs[strings.TrimSuffix(p, ".pack")] = info.Size()
 		case ".mtimes":
 			if w.cruft == nil {
 				w.cruft = make(map[string]bool)
@@ -545,6 +550,7 @@ func (s *Store) applyMeasureLocked(e *entry, m scopeMeasure) {
 	s.usedBytes += m.size - e.size
 	e.size = m.size
 	e.regularPacks = m.regularPacks
+	e.biggestPack = m.biggestPack
 	e.hasBitmap = m.bitmap
 }
 

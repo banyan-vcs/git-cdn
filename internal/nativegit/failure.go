@@ -22,6 +22,10 @@ const (
 	// FailureMemoryKilled is a command the kernel killed for exceeding
 	// the memory limit of its control group.
 	FailureMemoryKilled ErrorKind = "memory_killed"
+	// FailureBitmapUnclosed is a bitmap Git could not write for the packs
+	// it was given, because they do not hold the whole history of their
+	// commits.
+	FailureBitmapUnclosed ErrorKind = "bitmap_unclosed"
 )
 
 // Error is a failed Git invocation with its class. The class reaches the log
@@ -72,6 +76,7 @@ func failureKind(tail []byte) ErrorKind {
 		patterns []string
 	}{
 		{FailureRefLocked, []string{"cannot lock", "lock': File exists"}},
+		{FailureBitmapUnclosed, []string{"doesn't have full closure"}},
 		{FailureOrigin, []string{
 			"Could not read from remote repository", "unable to access", "remote end hung up", "remote error",
 			"Authentication failed", "Access denied", "access denied", "Repository not found", "requested URL returned error",
