@@ -57,17 +57,27 @@ func (s *Server) SharedScopeIdentity(repo string) (string, bool) {
 
 // prepare answers a fetch from the cache. site is the upstream alias the
 // request was routed to, which the repository overview splits by.
-func (s *Server) prepare(r *http.Request, rt route, fetch protocol.Fetch, snapshot protocol.Snapshot, data []byte) (*responseFile, string, bool, error) {
+func (s *Server) prepare(w http.ResponseWriter, r *http.Request, rt route, fetch protocol.Fetch, snapshot protocol.Snapshot, data []byte, authCacheStatus string) (*responseFile, string, bool, bool, error) {
 	headers := s.headers(r)
-	return s.prepareObjects(r.Context(), scopeIdentity(rt.base, rt.repo), rt.id, fetch, snapshot, data, func(ctx context.Context, l *cache.Lease, roots []string) (bool, error) {
+	scope, site := scopeIdentity(rt.base, rt.repo), rt.id
+	// The first full fetch of a repository is answered by the response
+	// writer itself, with the origin's pack; that needs the writer the
+	// service wrapped, which a caller going straight to the handler lacks.
+	var stream coldStream
+	if output, ok := w.(*idleResponseWriter); ok {
+		stream = func(ctx context.Context, lease *cache.Lease, scope string, key []byte, failure string, roots []string) (bool, bool, error) {
+			return s.streamCold(ctx, output, r, rt, lease, scope, key, failure, site, authCacheStatus, snapshot, data, roots)
+		}
+	}
+	return s.prepareObjects(r.Context(), scope, site, fetch, snapshot, data, func(ctx context.Context, l *cache.Lease, roots []string) (bool, error) {
 		return l.Ensure(ctx, rt.target(rt.repo).String(), headers, roots)
-	})
+	}, stream)
 }
 
 func (s *Server) PrepareSSH(ctx context.Context, identity, site string, fetch protocol.Fetch, snapshot protocol.Snapshot, data []byte, source cache.HydrateSource) (*responseFile, string, bool, error) {
-	file, status, packHit, err := s.prepareObjects(ctx, identity, site, fetch, snapshot, data, func(ctx context.Context, l *cache.Lease, roots []string) (bool, error) {
+	file, status, packHit, _, err := s.prepareObjects(ctx, identity, site, fetch, snapshot, data, func(ctx context.Context, l *cache.Lease, roots []string) (bool, error) {
 		return l.EnsureWith(ctx, roots, source)
-	})
+	}, nil)
 	if err == nil {
 		s.local.Add(1)
 	}
@@ -525,13 +535,17 @@ func (s *Server) serveShared(ctx context.Context, lease *cache.Lease, scope stri
 	return file, true, false, nil
 }
 
-func (s *Server) prepareObjects(ctx context.Context, identity, site string, fetch protocol.Fetch, snapshot protocol.Snapshot, data []byte, ensure func(context.Context, *cache.Lease, []string) (bool, error)) (file *responseFile, status string, packHit bool, err error) {
+func (s *Server) prepareObjects(ctx context.Context, identity, site string, fetch protocol.Fetch, snapshot protocol.Snapshot, data []byte, ensure func(context.Context, *cache.Lease, []string) (bool, error), stream coldStream) (file *responseFile, status string, packHit, streamed bool, err error) {
 	started := time.Now()
 	phase := "pack_lookup"
 	ctx, cancel := context.WithTimeout(ctx, s.tune.Load().GitTimeout)
 	defer cancel()
 	scope := s.store.Key(identity)
 	defer func() {
+		// A stream answered the request; the record is its own.
+		if streamed {
+			return
+		}
 		// An expected outcome of an earlier failure, not a new one.
 		deferred := errors.Is(err, errGenerationBackoff) || errors.Is(err, cache.ErrHydrationBackoff) || errors.Is(err, cache.ErrDiskLow)
 		stage := phase
@@ -592,7 +606,7 @@ func (s *Server) prepareObjects(ctx context.Context, identity, site string, fetc
 				// any served fetch, so it arms the reconciliation too — before
 				// the pin goes, for the same reason as the gated paths.
 				s.served(scope, site, snapshot)
-				return s.warmResponse(ctx, scope, key, stored, unpin), "HIT", true, nil
+				return s.warmResponse(ctx, scope, key, stored, unpin), "HIT", true, false, nil
 			}
 			unpin()
 		}
@@ -601,7 +615,7 @@ func (s *Server) prepareObjects(ctx context.Context, identity, site string, fetc
 	// again until its backoff passes.
 	if s.generations.blocked(failure) {
 		phase = "generation_backoff"
-		return nil, "", false, errGenerationBackoff
+		return nil, "", false, false, errGenerationBackoff
 	}
 	// Shared read path: when every object the request needs is already
 	// cached, generation runs under a reader lease in parallel with other
@@ -625,35 +639,52 @@ func (s *Server) prepareObjects(ctx context.Context, identity, site string, fetc
 		lease.Release()
 		if served {
 			s.generations.done(failure)
-			return file, "HIT", packHit, nil
+			return file, "HIT", packHit, false, nil
 		}
 		if abort != nil {
-			return nil, "", false, abort
+			return nil, "", false, false, abort
 		}
 	}
 	phase = "lease"
 	leaseStarted = time.Now()
 	lease, err := s.store.Acquire(ctx, scope)
 	if err != nil {
-		return nil, "", false, err
+		return nil, "", false, false, err
 	}
-	defer lease.Release()
+	// A stream takes the lease with the response and releases it once the
+	// pack is indexed and published.
+	handed := false
+	defer func() {
+		if !handed {
+			lease.Release()
+		}
+	}()
 	logging.Logger(ctx, s.logger).DebugContext(ctx, "repository lease acquired", "queue_wait_ms", time.Since(leaseStarted).Milliseconds(), "cache_key", scope, "lease_mode", "exclusive")
 	if key != nil {
 		// Convert a stored hit's lease into a streaming pin: the response
 		// outlives the gate, but eviction cannot remove its scope mid-stream.
 		if file := s.storedUnderLease(ctx, scope, key, lease); file != nil {
 			s.served(scope, site, snapshot)
-			return file, "HIT", true, nil
+			return file, "HIT", true, false, nil
+		}
+	}
+	phase = "stream"
+	roots := unique(fetch.Wants)
+	if stream != nil && fetch.FullFetch() {
+		var held bool
+		if streamed, held, err = stream(ctx, lease, scope, key, failure, roots); streamed || err != nil {
+			// The worker that indexes the pack holds the lease from here,
+			// and releases it; nothing else may.
+			handed = held
+			return nil, "", false, streamed, err
 		}
 	}
 	phase = "hydrate"
-	roots := unique(fetch.Wants)
 	fetchCtx, fetchCancel := context.WithTimeout(ctx, s.tune.Load().FetchTimeout)
 	hit, err := ensure(fetchCtx, lease, roots)
 	fetchCancel()
 	if err != nil {
-		return nil, "", false, err
+		return nil, "", false, false, err
 	}
 	if !hit {
 		s.hydrated.Add(1)
@@ -661,28 +692,28 @@ func (s *Server) prepareObjects(ctx context.Context, identity, site string, fetc
 	phase = "haves"
 	data, err = localRequest(ctx, lease, fetch, roots, snapshot, data)
 	if err != nil {
-		return nil, "", false, err
+		return nil, "", false, false, err
 	}
 	if reply, ok := negotiationReply(fetch, data); ok {
 		file, err = s.replyFile(reply)
 		if err != nil {
-			return nil, "", false, err
+			return nil, "", false, false, err
 		}
 		s.generations.done(failure)
 		s.served(scope, site, snapshot)
-		return file, hitOrMiss(hit), false, nil
+		return file, hitOrMiss(hit), false, false, nil
 	}
 	if fetch.FullFetch() {
 		phase = "sync_refs"
 		if err := lease.SyncRefs(ctx, snapshot); err != nil {
-			return nil, "", false, err
+			return nil, "", false, false, err
 		}
 	}
 	if fetch.IncludeTag {
 		phase = "tags"
 		cached, missing, err := tagRoots(ctx, lease, snapshot, fetch.Wants)
 		if err != nil {
-			return nil, "", false, err
+			return nil, "", false, false, err
 		}
 		roots = unique(append(roots, cached...))
 		if len(missing) > 0 {
@@ -692,7 +723,7 @@ func (s *Server) prepareObjects(ctx context.Context, identity, site string, fetc
 			tagHit, err := ensure(fetchCtx, lease, missing)
 			fetchCancel()
 			if err != nil {
-				return nil, "", false, err
+				return nil, "", false, false, err
 			}
 			if !tagHit {
 				s.hydrated.Add(1)
@@ -701,7 +732,7 @@ func (s *Server) prepareObjects(ctx context.Context, identity, site string, fetc
 			roots = unique(append(roots, missing...))
 			if fetch.FullFetch() && !tagHit {
 				if err := lease.SyncRefs(ctx, snapshot); err != nil {
-					return nil, "", false, err
+					return nil, "", false, false, err
 				}
 			}
 		}
@@ -709,18 +740,18 @@ func (s *Server) prepareObjects(ctx context.Context, identity, site string, fetc
 	// A deadline that ran out while queueing says nothing about the
 	// response: it is not recorded as a generation failure.
 	if err := ctx.Err(); err != nil {
-		return nil, "", false, err
+		return nil, "", false, false, err
 	}
 	phase = "generate_local"
 	file, err = s.generateLocal(ctx, lease, scope, snapshot, roots, data, key)
 	if err != nil {
 		s.recordGenerationFailure(failure, err)
-		return nil, "", false, err
+		return nil, "", false, false, err
 	}
 	s.generations.done(failure)
 	// For full fetches the inline SyncRefs above already applied the
 	// snapshot, and the debounced call no-ops; partial and incremental
 	// generations schedule their prune through the background path.
 	s.served(scope, site, snapshot)
-	return file, hitOrMiss(hit), false, nil
+	return file, hitOrMiss(hit), false, false, nil
 }

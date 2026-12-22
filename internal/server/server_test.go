@@ -85,7 +85,7 @@ func TestCredentialsShareObjectsAndKeepAuthorizationIndependent(t *testing.T) {
 		require.Equal(t, expected, r.Header.Get("X-GitCDN-Cache-Status"))
 		responseBody(t, r)
 	}
-	require.EqualValues(t, 1, s.hydrated.Load())
+	awaitHydrations(t, s, 1)
 	require.EqualValues(t, 1, s.store.Stats().Entries)
 	require.EqualValues(t, 2, f.probes.Load())
 	r := postFetch(t, h.URL, "/gitlab/Group/Repo.git/git-upload-pack", fetchBody(f.tip), "Bearer denied-user", nil)
@@ -136,6 +136,7 @@ func TestCorruptCacheRepairsFromOrigin(t *testing.T) {
 	// test exercises object-store repair, so it runs with the pack cache off.
 	s, h := newCDN(t, f, func(c *config.Config) { c.MaxPackCacheBytes = -1 })
 	responseBody(t, postFetch(t, h.URL, "/gitlab/Group/Repo.git/git-upload-pack", fetchBody(f.tip), testAuthorization, nil))
+	awaitHydrations(t, s, 1)
 	var removed int
 	err := filepath.WalkDir(filepath.Join(s.store.Root, "repos"), func(path string, entry os.DirEntry, err error) error {
 		if err != nil {
@@ -157,11 +158,17 @@ func TestCorruptCacheRepairsFromOrigin(t *testing.T) {
 func TestLocalResponseFailureFallsBackBeforeHeaders(t *testing.T) {
 	f := newFixture(t)
 	s, h := newCDN(t, f, func(c *config.Config) { c.MaxResponseBytes = 16 })
-	r := postFetch(t, h.URL, "/gitlab/Group/Repo.git/git-upload-pack", fetchBody(f.tip), testAuthorization, nil)
+	// The first fetch of a repository relays the origin's pack, which no
+	// limit of the node's own responses bounds. The objects are cached
+	// meanwhile; the next request generates from them and fails.
+	path := "/gitlab/Group/Repo.git/git-upload-pack"
+	responseBody(t, postFetch(t, h.URL, path, fetchBody(f.tip), testAuthorization, nil))
+	require.Eventually(t, func() bool { return s.hydrated.Load() == 1 }, 10*time.Second, 10*time.Millisecond)
+	r := postFetch(t, h.URL, path, fetchBody(f.tip), testAuthorization, nil)
 	require.EqualValues(t, "BYPASS", r.Header.Get("X-GitCDN-Cache-Status"), "failed local pack was committed")
 	body := responseBody(t, r)
 	require.EqualValues(t, 1, bytes.Count(body, []byte("packfile\n")), "fallback appended a second response")
-	require.EqualValues(t, 0, s.local.Load(), "fallback appended a second response")
+	require.EqualValues(t, 1, s.local.Load(), "fallback appended a second response")
 }
 
 // The origin may close an idle keep-alive connection just as the node takes
@@ -194,10 +201,15 @@ func TestPassthroughIsSentAgainAfterALostConnection(t *testing.T) {
 	t.Cleanup(origin.Close)
 	// Too small for any response: the local generation fails and the
 	// request passes through.
-	_, h := newCDN(t, f, func(c *config.Config) {
+	s, h := newCDN(t, f, func(c *config.Config) {
 		c.Upstreams["gitlab"] = config.Upstream{URL: origin.URL + "/root"}
 		c.MaxResponseBytes = 16
 	})
+	// The first fetch of a repository is relayed, not passed through. A
+	// request of another shape fills the cache, so the one under test takes
+	// the path whose failed generation passes through.
+	responseBody(t, postFetch(t, h.URL, "/gitlab/Group/Repo.git/git-upload-pack", fetchBody(f.tip, "ofs-delta"), testAuthorization, nil))
+	awaitHydrations(t, s, 1)
 	response := postFetch(t, h.URL, "/gitlab/Group/Repo.git/git-upload-pack", body, testAuthorization, nil)
 	require.EqualValues(t, "BYPASS", response.Header.Get("X-GitCDN-Cache-Status"), "a passthrough lost on its connection was not sent again")
 	require.EqualValues(t, 1, bytes.Count(responseBody(t, response), []byte("packfile\n")), "the request was answered twice")
@@ -383,6 +395,7 @@ func TestMissingBlobIsRepairedWhenCommitStillExists(t *testing.T) {
 	// Runs with the response pack cache off; see TestCorruptCacheRepairsFromOrigin.
 	s, h := newCDN(t, f, func(c *config.Config) { c.MaxPackCacheBytes = -1 })
 	responseBody(t, postFetch(t, h.URL, "/gitlab/Group/Repo.git/git-upload-pack", fetchBody(f.tip), testAuthorization, nil))
+	awaitHydrations(t, s, 1)
 	var repo string
 	var pack []byte
 	err := filepath.WalkDir(filepath.Join(s.store.Root, "repos"), func(path string, e os.DirEntry, err error) error {
@@ -431,18 +444,28 @@ func TestRepositoryIsolationWithIdenticalObjects(t *testing.T) {
 		require.EqualValues(t, "MISS", r.Header.Get("X-GitCDN-Cache-Status"), "different repositories shared cache")
 		responseBody(t, r)
 	}
-	require.EqualValues(t, 2, s.hydrated.Load(), "repository identity not isolated")
+	awaitHydrations(t, s, 2)
 }
 
+// The origin has fetch_timeout to start answering a relayed first fetch.
+// One that does not is let go: the request passes through at once, the
+// scope backs off, and the next request does not wait for the origin again.
+// The stall is on the node's own request, which a cancellation ends on
+// every platform.
 func TestHydrationTimeoutFallsBack(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("stalled-connection cancellation does not sever the origin probe on Windows; covered on Linux and macOS")
-	}
 	f := newFixture(t)
+	var stalled atomic.Int64
 	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == "GET" && strings.HasPrefix(r.Header.Get("User-Agent"), "git/") {
-			<-r.Context().Done()
-			return
+		if r.Method == "POST" && r.Header.Get("User-Agent") == userAgent {
+			// The node's own POSTs are the refs probe and the relay; the
+			// relay is the one asking for a fetch.
+			body, err := io.ReadAll(r.Body)
+			if err == nil && bytes.HasPrefix(body, protocol.Encode("command=fetch\n")) {
+				stalled.Add(1)
+				<-r.Context().Done()
+				return
+			}
+			r.Body = io.NopCloser(bytes.NewReader(body))
 		}
 		f.origin.Config.Handler.ServeHTTP(w, r)
 	}))
@@ -459,6 +482,10 @@ func TestHydrationTimeoutFallsBack(t *testing.T) {
 	entries, err := os.ReadDir(s.store.Tmp)
 	require.NoError(t, err, "failed hydration retained staging data: %v %v", entries, err)
 	require.Len(t, entries, 0, "failed hydration retained staging data: %v %v", entries, err)
+	second := postFetch(t, h.URL, "/gitlab/Group/Repo.git/git-upload-pack", fetchBody(f.tip), testAuthorization, nil)
+	require.EqualValues(t, "BYPASS", second.Header.Get("X-GitCDN-Cache-Status"), "the scope did not back off after the timeout")
+	responseBody(t, second)
+	require.EqualValues(t, 1, stalled.Load(), "the backed-off scope waited for the origin again")
 }
 
 func TestMalformedAndOversizedFetchCannotStartGit(t *testing.T) {
@@ -499,18 +526,23 @@ func TestRepositoryLRUEvictsAndRefetches(t *testing.T) {
 		responseBody(t, r)
 	}
 	request("Group", "MISS")
+	awaitHydrations(t, s, 1)
 	firstSize := s.store.Stats().Bytes
 	// Measure the fixture first, then use a separate store that fits two
 	// scopes and no third.
 	s, h = newCDN(t, f, func(c *config.Config) { c.MaxCacheBytes = firstSize*2 + firstSize/2 })
 	request("Group", "MISS")
+	awaitHydrations(t, s, 1)
 	request("Other", "MISS")
+	awaitHydrations(t, s, 2)
 	request("Group", "HIT")
 	request("Third", "MISS")
+	awaitHydrations(t, s, 3)
 	stats := s.store.Stats()
 	require.EqualValues(t, 1, stats.Evictions, "LRU did not stay within limit: %+v", stats)
 	require.False(t, stats.Bytes > stats.MaxBytes, "LRU did not stay within limit: %+v", stats)
 	request("Other", "MISS")
+	awaitHydrations(t, s, 4)
 	request("Other", "HIT")
 	require.EqualValues(t, 2, s.store.Stats().Evictions, "evicted repository was not fetched again")
 }
@@ -518,10 +550,15 @@ func TestRepositoryLRUEvictsAndRefetches(t *testing.T) {
 func TestOversizedRepositoryFallsBackWithoutPublishing(t *testing.T) {
 	f := newFixture(t)
 	s, h := newCDN(t, f, func(c *config.Config) { c.MaxCacheBytes = 1 })
+	// The first fetch is relayed whatever the cache can hold. The cache
+	// that cannot take the repository publishes nothing and backs off, and
+	// the next request falls through to the origin.
+	first := postFetch(t, h.URL, "/gitlab/Group/Repo.git/git-upload-pack", fetchBody(f.tip), testAuthorization, nil)
+	require.EqualValues(t, "MISS", first.Header.Get("X-GitCDN-Cache-Status"))
+	require.True(t, bytes.Contains(responseBody(t, first), []byte("packfile\n")), "the relay did not return a valid pack")
 	r := postFetch(t, h.URL, "/gitlab/Group/Repo.git/git-upload-pack", fetchBody(f.tip), testAuthorization, nil)
 	require.EqualValues(t, "BYPASS", r.Header.Get("X-GitCDN-Cache-Status"), "oversized repository did not fall back")
 	require.True(t, bytes.Contains(responseBody(t, r), []byte("packfile\n")), "fallback did not return a valid pack")
-	require.EqualValues(t, 0, s.local.Load(), "oversized repository entered persistent cache")
 	require.EqualValues(t, 0, s.store.Stats().Bytes, "oversized repository entered persistent cache")
 	require.EqualValues(t, 0, s.store.Stats().ReservedBytes, "oversized repository entered persistent cache")
 }

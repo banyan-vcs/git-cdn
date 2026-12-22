@@ -22,12 +22,14 @@
 | discovery、ls-refs | 实时代理原站，保留协议能力和 refs |
 | v2 fetch，want 是新鲜的 tip / tag / peeled OID | 本地：鉴权 → 校验 → 补齐 → upload-pack |
 | v2 fetch 带 `deepen` 或 `filter` | 本地，同一路径；指令属于请求的一部分 |
+| 仓库的首次整仓 fetch，缓存里还没有对象 | 原站的包边转发给客户端，节点同时把它索引进缓存 |
 | have 协商 | 指向已授权历史内已缓存提交、或公告给该客户端的对象的 have 参与协商，其余的从请求里剥离 |
 | want-ref、SHA-256、v0/v1、未知扩展 | 完整回源 |
 | push（receive-pack）、Git LFS 端点 | 完整回源，不缓存 |
 
 每个 fetch 响应都带 `X-GitCDN-Cache-Status`：`HIT`（所需对象已完整存在）、
-`MISS`（本次补齐后本地生成）、`BYPASS`（原站响应——HIT 针对对象，不是复用
+`MISS`（本次补齐后本地生成；仓库的首次整仓 fetch 是边转发原站的包边入库）、
+`BYPASS`（原站响应——HIT 针对对象，不是复用
 的 pack）。相同的 clone 形状请求额外逐字复用已生成的响应
 （`X-GitCDN-Pack-Cache`，
 [docs/configuration.md](docs/configuration.md#response-pack-cache)）。
@@ -98,7 +100,7 @@ go test -race ./...
 go vet ./...
 ```
 
-70 个文件中的 388 个测试函数和 1 个 fuzz 入口；CI 在 Linux 和 macOS 上用
+73 个文件中的 401 个测试函数和 1 个 fuzz 入口；CI 在 Linux 和 macOS 上用
 标准 Git 客户端驱动带认证的 `git http-backend` 运行 `go test -race`
 （[docs/testing.md](docs/testing.md)）。
 

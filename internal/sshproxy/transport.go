@@ -296,41 +296,20 @@ func (o *origin) hydrate(ctx context.Context, password []byte, stage string, roo
 	return o.git.Run(ctx, stage, strings.NewReader(updates.String()), io.Discard, nil, "update-ref", "--stdin")
 }
 
+// receivePack hands output the pack the origin's answer carries, and reads
+// no further than the answer.
 func receivePack(input io.Reader, output io.Writer, max int64) error {
-	var written int64
-	inPack := false
-	for {
+	stream := protocol.PackStream{Sink: output, Max: max}
+	for !stream.Ended() {
 		p, err := readPacket(input)
 		if err != nil {
 			return err
 		}
-		if p.control == 0 || p.control == 2 {
-			break
-		}
-		if bytes.Equal(p.data, []byte("packfile\n")) {
-			inPack = true
-			continue
-		}
-		if !inPack || len(p.data) == 0 {
-			continue
-		}
-		switch p.data[0] {
-		case 1:
-			written += int64(len(p.data) - 1)
-			if written > max {
-				return fmt.Errorf("origin pack exceeds cache budget")
-			}
-			if _, err := output.Write(p.data[1:]); err != nil {
-				return err
-			}
-		case 3:
-			return fmt.Errorf("origin reported a Git fetch failure")
+		if err := stream.Feed(p.raw); err != nil {
+			return err
 		}
 	}
-	if !inPack || written == 0 {
-		return fmt.Errorf("origin did not send a pack")
-	}
-	return nil
+	return stream.End()
 }
 
 // identity returns the cache scope for this repository. A shared identity

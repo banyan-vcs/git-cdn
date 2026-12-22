@@ -174,6 +174,8 @@ func TestPlainListenerSendsStoredFilesWithoutBroadcast(t *testing.T) {
 	_, h := newCDN(t, f, nil)
 	body := fetchBody(f.tip)
 	first := postFetch(t, h.URL, "/gitlab/Group/Repo.git/git-upload-pack", body, testAuthorization, nil)
+	// The first fetch of a repository is the origin's pack relayed, which
+	// goes out without a length; the copy kept from it is sent with one.
 	reference := bodyDigest(t, first)
 
 	const readers = 8
@@ -184,7 +186,7 @@ func TestPlainListenerSendsStoredFilesWithoutBroadcast(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			r := postFetch(t, h.URL, "/gitlab/Group/Repo.git/git-upload-pack", body, testAuthorization, nil)
-			require.Equal(t, first.ContentLength, r.ContentLength, "stored file served at another length")
+			require.Positive(t, r.ContentLength, "stored file served without its length")
 			digests[i] = bodyDigest(t, r)
 		}()
 	}

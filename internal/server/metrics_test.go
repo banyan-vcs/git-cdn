@@ -52,11 +52,12 @@ func metricsOf(t *testing.T, h *httptest.Server) map[string]float64 {
 // that the per-site split shows.
 func TestMetricsDescribeRepositoriesWithoutNamingThem(t *testing.T) {
 	f, g := newFixture(t), newFixture(t)
-	_, h := newCDN(t, f, func(c *config.Config) { c.Upstreams["github"] = config.Upstream{URL: g.origin.URL + "/root"} })
+	s, h := newCDN(t, f, func(c *config.Config) { c.Upstreams["github"] = config.Upstream{URL: g.origin.URL + "/root"} })
 	responseBody(t, postFetch(t, h.URL, "/gitlab/Group/Repo.git/git-upload-pack", fetchBody(f.tip), testAuthorization, nil))
 	for range 2 {
 		responseBody(t, postFetch(t, h.URL, "/github/Group/Repo.git/git-upload-pack", fetchBody(g.tip), testAuthorization, nil))
 	}
+	awaitHydrations(t, s, 2)
 	before := time.Now()
 	output := metricsText(t, h)
 	for _, name := range []string{"Group", "Repo.git", "refs/"} {
@@ -113,13 +114,14 @@ func TestMetricsDescribeRepositoriesWithoutNamingThem(t *testing.T) {
 // class, and each hydration.
 func TestMetricsCarryDurationsAsHistograms(t *testing.T) {
 	f := newFixture(t)
-	_, h := newCDN(t, f, nil)
+	s, h := newCDN(t, f, nil)
 	advertisement, err := http.Get(h.URL + "/gitlab/Group/Repo.git/info/refs?service=git-upload-pack")
 	require.NoError(t, err)
 	advertisement.Body.Close()
 	body := fetchBody(f.tip)
 	responseBody(t, postFetch(t, h.URL, "/gitlab/Group/Repo.git/git-upload-pack", body, testAuthorization, nil))
 	responseBody(t, postFetch(t, h.URL, "/gitlab/Group/Repo.git/git-upload-pack", body, testAuthorization, nil))
+	awaitHydrations(t, s, 1)
 	values := metricsOf(t, h)
 	for name, want := range map[string]float64{
 		`gitcdn_request_duration_microseconds_count{kind="refs",cache_status="BYPASS"}`: 1,

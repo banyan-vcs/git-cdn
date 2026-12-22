@@ -41,7 +41,7 @@ func (b *eventBuffer) Write(p []byte) (int, error) {
 func TestRepositoryLogsTraceHydrationReuseAndBypass(t *testing.T) {
 	f := newFixture(t)
 	var output eventBuffer
-	_, h := newCDNWithLogger(t, f, nil, slog.New(slog.NewJSONHandler(&output, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	s, h := newCDNWithLogger(t, f, nil, slog.New(slog.NewJSONHandler(&output, &slog.HandlerOptions{Level: slog.LevelDebug})))
 	for i, body := range [][]byte{fetchBody(f.tip), fetchBody(f.tip), fetchBody(f.tip, "filter blob:none")} {
 		path := "/gitlab/Group/Repo.git/git-upload-pack"
 		if i == 2 {
@@ -53,6 +53,8 @@ func TestRepositoryLogsTraceHydrationReuseAndBypass(t *testing.T) {
 			require.Equal(t, "BYPASS", r.Header.Get("X-GitCDN-Cache-Status"))
 		}
 	}
+	// The first fetch was relayed; its hydration and its record follow it.
+	awaitHydrations(t, s, 1)
 	output.Lock()
 	defer output.Unlock()
 	var summaries []map[string]any
@@ -78,7 +80,7 @@ func TestRepositoryLogsTraceHydrationReuseAndBypass(t *testing.T) {
 	require.Equal(t, "HIT", summaries[1]["pack_cache_status"])
 	require.Equal(t, "NONE", summaries[2]["pack_cache_status"])
 	require.Equal(t, "LIVE", summaries[1]["auth_cache_status"])
-	for _, message := range []string{"upstream refs refreshed", "cache objects hydrated", "cache objects reused", "local fetch prepared", "upstream passthrough completed", "local pack generated", "response pack stream selected", "authorization probe completed"} {
+	for _, message := range []string{"upstream refs refreshed", "cache objects hydrated", "cache objects reused", "local fetch prepared", "upstream passthrough completed", "response pack stream selected", "authorization probe completed", "cold fetch streamed", "cold fetch cached"} {
 		require.Contains(t, messages, message)
 	}
 	require.NotContains(t, output.String(), testAuthorization)
@@ -174,7 +176,7 @@ func TestResponseGenerationWaitLogsCompletionAndCancellation(t *testing.T) {
 			defer cancel()
 			done := make(chan error, 1)
 			go func() {
-				file, _, _, err := s.prepare(r.WithContext(ctx), rt, fetch, snapshot, data)
+				file, _, _, _, err := s.prepare(httptest.NewRecorder(), r.WithContext(ctx), rt, fetch, snapshot, data, "LIVE")
 				if file != nil {
 					file.Close()
 				}
