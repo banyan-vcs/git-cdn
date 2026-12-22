@@ -165,7 +165,9 @@
         <p>缺失的 roots 按精确 OID 拉入 staging，校验后连同 GC pins 一起
         发布；roots 列表走标准输入，带几千个 tag 的 clone 也只是一次
         fetch。已验证的旧 roots 通过 alternates 参与增量协商。补齐失败后
-        仓库进入退避，不会每个请求都重试一遍。</p></div>
+        仓库进入退避，不会每个请求都重试一遍。仓库的首次整仓 fetch 只等
+        一个包：原站的答复边转发给客户端，Git 同时把同一路数据索引进
+        缓存。</p></div>
       <div class="card"><h3>服务</h3>
         <p>请求专属的 refs 视图在共享租约下驱动本地 upload-pack，同一
         仓库的热 fetch 可以并行。响应先落入有上限的暂存文件，Git 成功
@@ -177,6 +179,7 @@
         <tr><td>discovery · ls-refs</td><td>实时代理原站，保留协议能力和 refs</td></tr>
         <tr><td>v2 fetch，want 是新鲜的 tip / tag / peeled OID</td><td>本地服务——上面的四步</td></tr>
         <tr><td>v2 fetch 带 <code>deepen</code> 或 <code>filter</code></td><td>本地服务，同一路径——指令属于请求的一部分</td></tr>
+        <tr><td>仓库的首次整仓 fetch，缓存里还没有对象</td><td>原站的包边转发给客户端，节点同时把它索引进缓存——客户端只等一个包，不是两个</td></tr>
         <tr><td>v2 fetch，want 是其他 OID</td><td>交给原站决定——带 filter 的克隆之后按 OID 懒取 blob 走这一条</td></tr>
         <tr><td>浅克隆里发起的 v2 fetch</td><td>完整回源——请求用 <code>shallow</code> 行说明它持有的边界（<code style="white-space:nowrap">fetch --depth</code>，以及 <code style="white-space:nowrap">--deepen</code> 和 <code style="white-space:nowrap">--unshallow</code>）</td></tr>
         <tr><td>have 协商</td><td>指向已授权历史内已缓存提交、或公告给该客户端的对象的 have 参与协商，其余的从请求里剥离；一轮里一个都不剩时，回一个 NAK</td></tr>
@@ -191,12 +194,12 @@
       <div><b><span class="badge hit">HIT</span></b>
         所需对象在缓存中已经完整</div>
       <div><b><span class="badge miss">MISS</span></b>
-        本次请求补齐对象后本地生成</div>
+        本次请求补齐对象后本地生成；或仓库首次整仓 fetch 时边转发原站的包边入库</div>
       <div><b><span class="badge bypass">BYPASS</span></b>
         原站响应——HIT 针对对象，不是复用的 pack</div>
     </div>
     <p style="margin-top:26px;max-width:46em;color:var(--ink-soft)">
-      这些行为由 70 个文件中的 388 个测试函数和 1 个 fuzz 入口钉死，CI
+      这些行为由 73 个文件中的 401 个测试函数和 1 个 fuzz 入口钉死，CI
       带 race 检测运行，
       用标准 Git 客户端驱动带认证的 <code>git http-backend</code>——
       <a href="https://github.com/banyan-vcs/git-cdn/blob/next/docs/testing.md">docs/testing.md</a>。</p>
@@ -244,9 +247,9 @@
         请求照常服务，不再被下一个请求打断——只有建副本和安装这两小段
         占仓库的独占闸门。cruft GC 的保留窗口最短 14 天，
         有自己的时限，并顺带重建 commit-graph，让祖先判断停在
-        generation 边界。含 1 MiB 以上 pack 的仓库一分钟内会得到覆盖其
-        大包的可达性位图，clone 直接拷贝存好的对象，不再重新编码；repack
-        不动这些包时位图原样保留。失败保留原
+        generation 边界。含 1 MiB 以上 pack 的仓库，等每分钟的维护扫描
+        发现它空闲时，会给大包建一份可达性位图，clone 直接拷贝存好的
+        对象，不再重新编码；repack 不动这些包时位图原样保留。失败保留原
         pack，按倍增退避重试；容量不足
         跳过维护，不影响客户端响应。</p></div>
       <div class="card"><h3><span class="glyph">▣</span>Git 进程的 cgroup 隔离</h3>
@@ -329,7 +332,7 @@
 <span class="c"># 默认多站点（github + gitlab），仅绑定回环地址：</span>
 git clone http://127.0.0.1:8080/github/git/git.git
 
-<span class="c"># 第一次 clone 补齐缓存并在本地服务（MISS），
+<span class="c"># 第一次 clone：原站的包边转发边入库（MISS），
 # 之后都是 HIT；每个 fetch 响应都带：</span>
 X-GitCDN-Cache-Status: <span class="m">MISS</span>
 X-GitCDN-Cache-Status: <span class="h">HIT</span></code></pre>

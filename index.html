@@ -175,7 +175,9 @@
         input, so a clone with thousands of tags is one fetch. Verified
         existing roots join incremental negotiation through alternates. A
         hydration that fails backs the repository off instead of repeating
-        with every request.</p></div>
+        with every request. A repository's first full fetch waits for one
+        pack, not two: the origin's answer is relayed to the client as it
+        comes while Git indexes the same stream for the cache.</p></div>
       <div class="card"><h3>Serve</h3>
         <p>A request-specific ref view feeds local upload-pack under a shared
         lease, so warm fetches of one repository run in parallel. The
@@ -188,6 +190,7 @@
         <tr><td>discovery · ls-refs</td><td>live upstream forwarding, capabilities and refs preserved</td></tr>
         <tr><td>v2 fetch, wants are fresh tip / tag / peeled OIDs</td><td>served locally — the four steps above</td></tr>
         <tr><td>v2 fetch with <code>deepen</code> or <code>filter</code></td><td>served locally, same path — the directives are part of the request</td></tr>
+        <tr><td>a repository's first full fetch, nothing cached yet</td><td>the origin's pack relayed while the node indexes it for the cache — one pack to the client, not two</td></tr>
         <tr><td>v2 fetch whose wants are other OIDs</td><td>forwarded upstream for the origin to decide — the lazy blob fetches of a filtered clone go here</td></tr>
         <tr><td>v2 fetch sent from a shallow clone</td><td>forwarded upstream — it names the boundaries it holds in <code>shallow</code> lines (<code style="white-space:nowrap">fetch --depth</code>, <code style="white-space:nowrap">--deepen</code>, <code style="white-space:nowrap">--unshallow</code>)</td></tr>
         <tr><td>have negotiation</td><td>haves naming cached commits inside the authorized history, or an object advertised to the client, are used; the others are dropped from the request, and a round left with none is answered with a NAK</td></tr>
@@ -202,12 +205,13 @@
       <div><b><span class="badge hit">HIT</span></b>
         required objects were already complete in the cache</div>
       <div><b><span class="badge miss">MISS</span></b>
-        objects were hydrated this request, then served locally</div>
+        objects were hydrated this request, then served locally — or the
+        origin's pack relayed while the cache filled behind it</div>
       <div><b><span class="badge bypass">BYPASS</span></b>
         an upstream response — HIT counts objects, not reused packs</div>
     </div>
     <p style="margin-top:26px;max-width:46em;color:var(--ink-soft)">
-      The behavior is pinned by 388 test functions across 70 files plus a
+      The behavior is pinned by 401 test functions across 73 files plus a
       fuzz target, race-enabled in CI, driving an authenticated
       <code>git http-backend</code> with standard Git clients —
       <a href="https://github.com/banyan-vcs/git-cdn/blob/next/docs/testing.md">docs/testing.md</a>.</p>
@@ -264,10 +268,10 @@
         repository's exclusive gate. Cruft GC with a 14-day
         minimum retention window and its own deadline, rebuilding the
         commit-graph so ancestry checks stop at generation boundaries. A
-        repository with a pack of a mebibyte or more gets a reachability
-        bitmap over its big packs within a minute, so a clone copies
-        stored objects instead of encoding them again; a repack that
-        leaves those packs alone keeps the bitmap.
+        repository with a pack of a mebibyte or more is given a reachability
+        bitmap over its big packs once a maintenance scan finds it idle, so
+        a clone copies stored objects instead of encoding them again; a
+        repack that leaves those packs alone keeps the bitmap.
         Failures keep the
         existing packs and are retried under a doubling backoff; capacity
         shortage skips maintenance without failing clients.</p></div>
@@ -373,9 +377,9 @@
 <span class="c"># multi-site default (github + gitlab), loopback-bound:</span>
 git clone http://127.0.0.1:8080/github/git/git.git
 
-<span class="c"># the first clone hydrates the cache and is served locally
-# (MISS), the next ones are HIT; every fetch response
-# carries:</span>
+<span class="c"># the first clone is the origin's pack relayed while the cache
+# fills behind it (MISS), the next ones are HIT; every fetch
+# response carries:</span>
 X-GitCDN-Cache-Status: <span class="m">MISS</span>
 X-GitCDN-Cache-Status: <span class="h">HIT</span></code></pre>
       </div>
