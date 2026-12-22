@@ -207,7 +207,7 @@
         an upstream response — HIT counts objects, not reused packs</div>
     </div>
     <p style="margin-top:26px;max-width:46em;color:var(--ink-soft)">
-      The behavior is pinned by 383 test functions across 70 files plus a
+      The behavior is pinned by 388 test functions across 70 files plus a
       fuzz target, race-enabled in CI, driving an authenticated
       <code>git http-backend</code> with standard Git clients —
       <a href="https://github.com/banyan-vcs/git-cdn/blob/next/docs/testing.md">docs/testing.md</a>.</p>
@@ -264,8 +264,10 @@
         repository's exclusive gate. Cruft GC with a 14-day
         minimum retention window and its own deadline, rebuilding the
         commit-graph so ancestry checks stop at generation boundaries. A
-        quiet repository of one or two packs gets a reachability bitmap,
-        so a clone copies stored objects instead of encoding them again.
+        repository with a pack of a mebibyte or more gets a reachability
+        bitmap over its big packs within a minute, so a clone copies
+        stored objects instead of encoding them again; a repack that
+        leaves those packs alone keeps the bitmap.
         Failures keep the
         existing packs and are retried under a doubling backoff; capacity
         shortage skips maintenance without failing clients.</p></div>

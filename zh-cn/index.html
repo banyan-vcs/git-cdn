@@ -196,7 +196,7 @@
         原站响应——HIT 针对对象，不是复用的 pack</div>
     </div>
     <p style="margin-top:26px;max-width:46em;color:var(--ink-soft)">
-      这些行为由 70 个文件中的 383 个测试函数和 1 个 fuzz 入口钉死，CI
+      这些行为由 70 个文件中的 388 个测试函数和 1 个 fuzz 入口钉死，CI
       带 race 检测运行，
       用标准 Git 客户端驱动带认证的 <code>git http-backend</code>——
       <a href="https://github.com/banyan-vcs/git-cdn/blob/next/docs/testing.md">docs/testing.md</a>。</p>
@@ -244,8 +244,9 @@
         请求照常服务，不再被下一个请求打断——只有建副本和安装这两小段
         占仓库的独占闸门。cruft GC 的保留窗口最短 14 天，
         有自己的时限，并顺带重建 commit-graph，让祖先判断停在
-        generation 边界。空闲且只有一两个 pack 的仓库会得到一份可达性
-        位图，clone 直接拷贝存好的对象，不再重新编码。失败保留原
+        generation 边界。含 1 MiB 以上 pack 的仓库一分钟内会得到覆盖其
+        大包的可达性位图，clone 直接拷贝存好的对象，不再重新编码；repack
+        不动这些包时位图原样保留。失败保留原
         pack，按倍增退避重试；容量不足
         跳过维护，不影响客户端响应。</p></div>
       <div class="card"><h3><span class="glyph">▣</span>Git 进程的 cgroup 隔离</h3>
