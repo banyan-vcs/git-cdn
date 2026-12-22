@@ -112,6 +112,9 @@ func Open(root string, git *nativegit.Runner, maxBytes int64, options ...RepackO
 	if s.repack.GCInterval == 0 {
 		s.repack.GCInterval = 24 * time.Hour
 	}
+	if s.repack.BitmapMinPack <= 0 {
+		s.repack.BitmapMinPack = defaultBitmapMinPack
+	}
 	if s.repack.GCRetention == 0 {
 		s.repack.GCRetention = MinimumGCRetention
 	}
